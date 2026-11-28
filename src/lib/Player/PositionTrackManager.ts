@@ -3,6 +3,15 @@ import { isEventActive, isEnabled } from './EventUtils';
 import { Level } from 'adofai';
 import type { TileBases } from './TileBases';
 
+// 90% 的 ADOFAI 角度是 0..360 整数：查表比每砖两次 Math.cos/sin 快一个数量级。
+const COS_DEG = new Float64Array(361);
+const SIN_DEG = new Float64Array(361);
+for (let i = 0; i <= 360; i++) {
+    const rad = i * Math.PI / 180;
+    COS_DEG[i] = Math.cos(rad);
+    SIN_DEG[i] = Math.sin(rad);
+}
+
 export interface PositionTrackEvent {
     positionOffset?: [number, number] | { x: number; y: number };
     relativeTo?: [number, string];
@@ -138,6 +147,16 @@ export class PositionTrackManager {
         return this.positionTrackEvents.size > 0;
     }
 
+    /** 是否有事件改过 stickToFloors（没有则全谱沿用 settings 默认值）。 */
+    public hasStickOverrides(): boolean {
+        for (const list of this.positionTrackEvents.values()) {
+            for (const event of list) {
+                if (event.stickToFloors !== undefined) return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * 计算基础位置与 PositionTrack 事件结果（紧凑数组）。
      * 多次调用会重算（editorMode 影响 editorOnly 事件，语义同旧实现）。
@@ -154,38 +173,43 @@ export class PositionTrackManager {
         const TILE_SIZE = PositionTrackManager.TILE_SIZE;
 
         this.tileCount = tileCount;
-
-        const baseX = new Float64Array(tileCount);
-        const baseY = new Float64Array(tileCount);
-        const floats = new Float64Array(tileCount);
-        for (let i = 0; i < tileCount; i++) {
-            const a = rawAngleData[i];
-            if (a === undefined || a === null) {
-                floats[i] = (floats[i - 1] || 0) + 180;
-            } else {
-                floats[i] = a === 999 ? (floats[i - 1] || 0) + 180 : a;
-            }
-        }
-        // 官方最后一个砖块的 exitAngle = entryAngle + π，即继承上一砖方向。
-        // 位置数组本身只用 floats[i] 推进到 i+1，但保持一致避免后续复用出错。
-        if (tileCount > 1) floats[tileCount - 1] = floats[tileCount - 2];
-
-        let px = 0, py = 0;
-        for (let i = 0; i < tileCount; i++) {
-            // tilePositions[k] = 前 k 步累积（与旧实现一致：先 set(0)，循环里 set(i+1)）
-            baseX[i] = px;
-            baseY[i] = py;
-            const rad = floats[i] * Math.PI / 180;
-            px += Math.cos(rad) * TILE_SIZE;
-            py += Math.sin(rad) * TILE_SIZE;
-        }
-
         const defaultStick = isEnabled(this.levelData.settings?.stickToFloors, true);
 
-        // 无事件：work 直接等于 base，旋转/缩放/透明度默认。
+        if (tileCount === 0) {
+            this.workX = new Float64Array(0);
+            this.workY = new Float64Array(0);
+            this.workRot = this.workScale = this.workOpacity = null;
+            this.workStick = null;
+            this.computed = true;
+            this.computedEditorMode = isEditorMode;
+            return;
+        }
+
+        // ── No PositionTrack events: one pass directly into the final arrays ──
+        // 旧实现也先建 baseX/baseY/floats 三个 n×f64，再加一份 work；对 67M
+        // 砖就是 1.6GB 的临时/常驻数组。这里直接写 work。
         if (this.positionTrackEvents.size === 0) {
-            this.workX = baseX;
-            this.workY = baseY;
+            const wx = new Float64Array(tileCount);
+            const wy = new Float64Array(tileCount);
+            let px = 0, py = 0, float = 0;
+            for (let i = 0; i < tileCount; i++) {
+                const a = rawAngleData[i];
+                if (a === undefined || a === null) float += 180;
+                else float = a === 999 ? float + 180 : a;
+                wx[i] = px;
+                wy[i] = py;
+                const fi = float | 0;
+                if (float === fi && float >= 0 && float <= 360) {
+                    px += COS_DEG[fi] * TILE_SIZE;
+                    py += SIN_DEG[fi] * TILE_SIZE;
+                } else {
+                    const rad = float * Math.PI / 180;
+                    px += Math.cos(rad) * TILE_SIZE;
+                    py += Math.sin(rad) * TILE_SIZE;
+                }
+            }
+            this.workX = wx;
+            this.workY = wy;
             this.workRot = null;
             this.workScale = null;
             this.workOpacity = null;
@@ -195,48 +219,214 @@ export class PositionTrackManager {
             return;
         }
 
+        // 只分配真正被事件使用的属性数组。没有 rotation/scale/opacity/stick
+        // 的 PositionTrack 事件（本谱只有一个 positionOffset）不再为 67M 砖
+        // 分配 4 份全量数组（约 870MB）。
+        let usesRot = false, usesScale = false, usesOpacity = false, usesStick = false;
+        for (const list of this.positionTrackEvents.values()) {
+            for (const event of list) {
+                if (event.rotation !== undefined && event.rotation !== null) usesRot = true;
+                if (event.scale !== undefined && event.scale !== null) usesScale = true;
+                if (event.opacity !== undefined && event.opacity !== null) usesOpacity = true;
+                if (event.stickToFloors !== undefined) usesStick = true;
+            }
+        }
+
         const workX = new Float64Array(tileCount);
         const workY = new Float64Array(tileCount);
-        const workRot = new Float32Array(tileCount);
-        const workScale = new Float32Array(tileCount);
-        const workOpacity = new Float32Array(tileCount);
-        const workStick = new Uint8Array(tileCount);
+        const workRot = usesRot ? new Float32Array(tileCount) : null;
+        const workScale = usesScale ? new Float32Array(tileCount) : null;
+        const workOpacity = usesOpacity ? new Float32Array(tileCount) : null;
+        const workStick = usesStick ? new Uint8Array(tileCount) : null;
 
-        // ── 位置（加法型）：Fenwick 树"后缀加法 + 点查询" ────────────────
-        // 旧实现对每个 non-justThisTile 事件都循环 [floor, tileCount) 逐砖调整，
-        // 复杂度 O(事件 × 砖数)：本谱 23,604 个 PositionTrack 事件 × 677 万砖
-        // ≈ 千亿次操作 → 加载直接挂死。BIT 后每事件 O(log n)。
-        const bitSize = tileCount + 1;
-        const bitX = new Float64Array(bitSize);
-        const bitY = new Float64Array(bitSize);
-        const pointX = new Float64Array(tileCount);
-        const pointY = new Float64Array(tileCount);
-        const bitAdd = (idx: number, dx: number, dy: number): void => {
-            for (let i = idx + 1; i < bitSize; i += i & -i) { bitX[i] += dx; bitY[i] += dy; }
+        // Sorted event floors: advance a cursor instead of Map.get() per tile.
+        const eventFloors: number[] = [];
+        for (const floor of this.positionTrackEvents.keys()) {
+            if (floor >= 0 && floor < tileCount) eventFloors.push(floor);
+        }
+        eventFloors.sort((a, b) => a - b);
+
+        // 绝大多数 PositionTrack 使用 `relativeTo: [0, ThisTile]`（只平移本砖及之后），
+        // 不需要查询任意 target 的历史位置。此时可以单遍同时算 base+事件结果，
+        // 省掉一份 n×Float32 base（67M = 268MB）和整趟第二次循环。
+        let needsBasePositions = false;
+        for (let k = 0; k < eventFloors.length && !needsBasePositions; k++) {
+            const floor = eventFloors[k];
+            const list = this.positionTrackEvents.get(floor);
+            if (!list) continue;
+            for (const event of list) {
+                if (!event.relativeTo) continue;
+                if (this.IDFromTile(event.relativeTo, floor) !== floor) {
+                    needsBasePositions = true;
+                    break;
+                }
+            }
+        }
+
+        if (!needsBasePositions) {
+            let rangeCurrentX = 0, rangeCurrentY = 0;
+            let curScale = 1, curRot = 0, curOpacity = 1, curStick = defaultStick ? 1 : 0;
+            let eventCursor = 0;
+            let float = 0, px = 0, py = 0;
+
+            for (let floor = 0; floor < tileCount; floor++) {
+                let events: PositionTrackEvent[] | undefined;
+                if (eventCursor < eventFloors.length && eventFloors[eventCursor] === floor) {
+                    events = this.positionTrackEvents.get(floor);
+                    eventCursor++;
+                }
+
+                let tileScale: number | null = null;
+                let tileRot: number | null = null;
+                let tileOpacity: number | null = null;
+                let tileStick: number | null = null;
+                let pointThisX = 0, pointThisY = 0;
+
+                if (events) {
+                    for (const event of events) {
+                        if (event.editorOnly && !isEditorMode) continue;
+
+                        if (!this.isDisabled(event, 'positionOffset')) {
+                            let changeX = 0, changeY = 0;
+                            if (event.positionOffset) {
+                                const pos = this.normalizeVec2(event.positionOffset);
+                                changeX += pos[0] * TILE_SIZE;
+                                changeY += pos[1] * TILE_SIZE;
+                            }
+                            if (event.justThisTile) {
+                                pointThisX += changeX;
+                                pointThisY += changeY;
+                            } else {
+                                rangeCurrentX += changeX;
+                                rangeCurrentY += changeY;
+                            }
+                        }
+
+                        if (event.scale !== undefined && event.scale !== null && !this.isDisabled(event, 'scale')) {
+                            const s = event.scale / 100;
+                            tileScale = s;
+                            if (!event.justThisTile) curScale = s;
+                        }
+                        if (event.rotation !== undefined && event.rotation !== null && !this.isDisabled(event, 'rotation')) {
+                            tileRot = event.rotation;
+                            if (!event.justThisTile) curRot = event.rotation;
+                        }
+                        if (event.opacity !== undefined && event.opacity !== null && !this.isDisabled(event, 'opacity')) {
+                            const o = event.opacity / 100;
+                            tileOpacity = o;
+                            if (!event.justThisTile) curOpacity = o;
+                        }
+                        if (event.stickToFloors !== undefined && !this.isDisabled(event, 'stickToFloors')) {
+                            const v = this.parseStickToFloors(event.stickToFloors) ? 1 : 0;
+                            tileStick = v;
+                            if (!event.justThisTile) curStick = v;
+                        }
+                    }
+                }
+
+                workX[floor] = px + rangeCurrentX + pointThisX;
+                workY[floor] = py + rangeCurrentY + pointThisY;
+                if (workScale) workScale[floor] = tileScale !== null ? tileScale : curScale;
+                if (workRot) workRot[floor] = tileRot !== null ? tileRot : curRot;
+                if (workOpacity) workOpacity[floor] = tileOpacity !== null ? tileOpacity : curOpacity;
+                if (workStick) workStick[floor] = tileStick !== null ? tileStick : curStick;
+
+                const a = rawAngleData[floor];
+                if (a === undefined || a === null) float += 180;
+                else float = a === 999 ? float + 180 : a;
+                const fi = float | 0;
+                if (float === fi && float >= 0 && float <= 360) {
+                    px += COS_DEG[fi] * TILE_SIZE;
+                    py += SIN_DEG[fi] * TILE_SIZE;
+                } else {
+                    const rad = float * Math.PI / 180;
+                    px += Math.cos(rad) * TILE_SIZE;
+                    py += Math.sin(rad) * TILE_SIZE;
+                }
+            }
+
+            this.workX = workX;
+            this.workY = workY;
+            this.workRot = workRot;
+            this.workScale = workScale;
+            this.workOpacity = workOpacity;
+            this.workStick = workStick;
+            this.computed = true;
+            this.computedEditorMode = isEditorMode;
+            return;
+        }
+
+        // ── Base positions (Float32: enough for track geometry; saves 536MB) ──
+        const baseX = new Float32Array(tileCount);
+        const baseY = new Float32Array(tileCount);
+        {
+            let px = 0, py = 0, float = 0;
+            for (let i = 0; i < tileCount; i++) {
+                const a = rawAngleData[i];
+                if (a === undefined || a === null) float += 180;
+                else float = a === 999 ? float + 180 : a;
+                baseX[i] = px;
+                baseY[i] = py;
+                const fi = float | 0;
+                if (float === fi && float >= 0 && float <= 360) {
+                    px += COS_DEG[fi] * TILE_SIZE;
+                    py += SIN_DEG[fi] * TILE_SIZE;
+                } else {
+                    const rad = float * Math.PI / 180;
+                    px += Math.cos(rad) * TILE_SIZE;
+                    py += Math.sin(rad) * TILE_SIZE;
+                }
+            }
+        }
+
+        // Fenwick over the *events* (not over all tiles): supports relativeTo
+        // queries for historical ranges in O(log K). K = number of event floors.
+        const K = eventFloors.length;
+        const bitX = new Float64Array(K + 1);
+        const bitY = new Float64Array(K + 1);
+        const floorIndex = new Map<number, number>();
+        for (let k = 0; k < K; k++) floorIndex.set(eventFloors[k], k);
+        const bitAddAt = (pos: number, dx: number, dy: number): void => {
+            for (let i = pos + 1; i <= K; i += i & -i) { bitX[i] += dx; bitY[i] += dy; }
         };
-        const bitSumX = (idx: number): number => {
+        const bitPrefix = (count: number, arr: Float64Array): number => {
             let s = 0;
-            for (let i = idx + 1; i > 0; i -= i & -i) s += bitX[i];
+            for (let i = count; i > 0; i -= i & -i) s += arr[i];
             return s;
         };
-        const bitSumY = (idx: number): number => {
-            let s = 0;
-            for (let i = idx + 1; i > 0; i -= i & -i) s += bitY[i];
-            return s;
+        const rangeQuery = (target: number, arr: Float64Array): number => {
+            // Count event floors <= target.
+            let lo = 0, hi = K;
+            while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (eventFloors[mid] <= target) lo = mid + 1;
+                else hi = mid;
+            }
+            return bitPrefix(lo, arr);
         };
+        const pointX = new Map<number, number>();
+        const pointY = new Map<number, number>();
 
         // ADOFAI's `vector`: accumulated non-justThisTile offset, used for relativeTo
         let vectorX = 0, vectorY = 0;
+        let rangeCurrentX = 0, rangeCurrentY = 0;
 
         // 持续状态（对应旧实现里"fill 到结尾"的效果）
         let curScale = 1, curRot = 0, curOpacity = 1, curStick = defaultStick ? 1 : 0;
+        let eventCursor = 0;
 
         for (let floor = 0; floor < tileCount; floor++) {
-            const events = this.positionTrackEvents.get(floor);
+            let events: PositionTrackEvent[] | undefined;
+            if (eventCursor < K && eventFloors[eventCursor] === floor) {
+                events = this.positionTrackEvents.get(floor);
+                eventCursor++;
+            }
+
             let tileScale: number | null = null;
             let tileRot: number | null = null;
             let tileOpacity: number | null = null;
             let tileStick: number | null = null;
+            let pointThisX = 0, pointThisY = 0;
 
             if (events) {
                 for (const event of events) {
@@ -258,19 +448,24 @@ export class PositionTrackManager {
                         }
 
                         if (targetTileId !== floor && targetTileId < tileCount) {
-                            const targetX = baseX[targetTileId] + bitSumX(targetTileId) + pointX[targetTileId];
-                            const targetY = baseY[targetTileId] + bitSumY(targetTileId) + pointY[targetTileId];
+                            const targetX = baseX[targetTileId] + rangeQuery(targetTileId, bitX) + (pointX.get(targetTileId) ?? 0);
+                            const targetY = baseY[targetTileId] + rangeQuery(targetTileId, bitY) + (pointY.get(targetTileId) ?? 0);
                             changeX += targetX - (baseX[floor] + vectorX);
                             changeY += targetY - (baseY[floor] + vectorY);
                         }
 
                         if (event.justThisTile) {
-                            pointX[floor] += changeX;
-                            pointY[floor] += changeY;
+                            pointThisX += changeX;
+                            pointThisY += changeY;
+                            pointX.set(floor, pointThisX);
+                            pointY.set(floor, pointThisY);
                         } else {
-                            bitAdd(floor, changeX, changeY);
-                            vectorX = bitSumX(floor) + pointX[floor];
-                            vectorY = bitSumY(floor) + pointY[floor];
+                            rangeCurrentX += changeX;
+                            rangeCurrentY += changeY;
+                            const pos = floorIndex.get(floor);
+                            if (pos !== undefined) bitAddAt(pos, changeX, changeY);
+                            vectorX = rangeCurrentX + pointThisX;
+                            vectorY = rangeCurrentY + pointThisY;
                         }
                     }
 
@@ -303,16 +498,14 @@ export class PositionTrackManager {
                 }
             }
 
-            // 当前砖的值：事件直接赋值优先（同 floor 后写覆盖），否则用持续状态
-            workScale[floor] = tileScale !== null ? tileScale : curScale;
-            workRot[floor] = tileRot !== null ? tileRot : curRot;
-            workOpacity[floor] = tileOpacity !== null ? tileOpacity : curOpacity;
-            workStick[floor] = tileStick !== null ? tileStick : curStick;
-        }
+            workX[floor] = baseX[floor] + rangeCurrentX + pointThisX;
+            workY[floor] = baseY[floor] + rangeCurrentY + pointThisY;
 
-        for (let i = 0; i < tileCount; i++) {
-            workX[i] = baseX[i] + bitSumX(i) + pointX[i];
-            workY[i] = baseY[i] + bitSumY(i) + pointY[i];
+            // 当前砖的值：事件直接赋值优先（同 floor 后写覆盖），否则用持续状态
+            if (workScale) workScale[floor] = tileScale !== null ? tileScale : curScale;
+            if (workRot) workRot[floor] = tileRot !== null ? tileRot : curRot;
+            if (workOpacity) workOpacity[floor] = tileOpacity !== null ? tileOpacity : curOpacity;
+            if (workStick) workStick[floor] = tileStick !== null ? tileStick : curStick;
         }
 
         this.workX = workX;

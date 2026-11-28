@@ -9,6 +9,7 @@ export const translations = {
       buildingDecorations: "正在加载装饰物...",
       synthesizingHitsounds: "正在合成打拍音...",
       extractingZip: "正在解压 ZIP 文件...",
+      chooseLevel: "请选择要加载的谱面...",
       decompressingIlytx: "正在解压 ilytx 文件...",
       encodingIlybin: "正在编码谱面数据...",
       compressingIlytx: "正在压缩 ilytx 文件...",
@@ -124,6 +125,12 @@ export const translations = {
         levelBalanced: "均衡",
         levelSmallest: "最小体积",
         confirm: "导出",
+      },
+      zipDialog: {
+        title: "选择谱面",
+        hint: "压缩包内包含多个 .adofai 文件，请选择要加载的谱面",
+        select: "加载",
+        cancel: "取消",
       },
       delaySuggestion: {
         title: "建议的音频延迟",
@@ -271,6 +278,7 @@ export const translations = {
       buildingDecorations: "Loading decorations...",
       synthesizingHitsounds: "Synthesizing hitsounds...",
       extractingZip: "Extracting ZIP file...",
+      chooseLevel: "Choose a level to load...",
       decompressingIlytx: "Decompressing ilytx file...",
       encodingIlybin: "Encoding level data...",
       compressingIlytx: "Compressing ilytx file...",
@@ -386,6 +394,12 @@ export const translations = {
         levelBalanced: "Balanced",
         levelSmallest: "Smallest",
         confirm: "Export",
+      },
+      zipDialog: {
+        title: "Choose a Level",
+        hint: "This ZIP contains multiple .adofai files. Select one to load.",
+        select: "Load",
+        cancel: "Cancel",
       },
       delaySuggestion: {
         title: "Suggested Audio Delay",
@@ -527,6 +541,7 @@ export const translations = {
       buildingDecorations: "装飾を読み込み中...",
       synthesizingHitsounds: "ヒットサウンドを合成中...",
       extractingZip: "ZIPファイルを展開中...",
+      chooseLevel: "読み込む譜面を選択してください...",
       decompressingIlytx: "ilytxファイルを解凍中...",
       encodingIlybin: "譜面データをエンコード中...",
       compressingIlytx: "ilytxファイルを圧縮中...",
@@ -642,6 +657,12 @@ export const translations = {
         levelBalanced: "バランス",
         levelSmallest: "最小サイズ",
         confirm: "エクスポート",
+      },
+      zipDialog: {
+        title: "譜面を選択",
+        hint: "ZIP内に複数の .adofai ファイルがあります。読み込む譜面を選択してください。",
+        select: "読み込む",
+        cancel: "キャンセル",
       },
       delaySuggestion: {
         title: "推奨オーディオ遅延",

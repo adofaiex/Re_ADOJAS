@@ -199,7 +199,7 @@ export function useEditorState() {
   }, [settings, manualMode, noFail, t, bindOttoEvents])
 
   // File handlers
-  const { handleFileLoad, handleAudioLoad, handleVideoLoad, handleDecorationLoad, handleBGImageLoad, handleExport, handleExportCancel, handleExportConfirm, exportDialogOpen, exportInfo } = useFileHandlers({
+  const { handleFileLoad, handleAudioLoad, handleVideoLoad, handleDecorationLoad, handleBGImageLoad, handleExport, handleExportCancel, handleExportConfirm, exportDialogOpen, exportInfo, zipLevelChoices, handleZipLevelChoice } = useFileHandlers({
     setIsLoading,
     setLoadingProgress,
     setLoadingStatus,
@@ -666,6 +666,8 @@ export function useEditorState() {
     handleExportConfirm,
     exportDialogOpen,
     exportInfo,
+    zipLevelChoices,
+    handleZipLevelChoice,
     handlePlay,
     handleExitPlayMode,
     handleToggleManualPlay,

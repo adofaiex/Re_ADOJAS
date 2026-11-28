@@ -1,4 +1,6 @@
 import { addBlackWasm, halfColorWasm, rainbowWasm } from './WasmTileColor';
+import { HUGE_TILE_THRESHOLD } from '../PerfLimits';
+import { getActionIndex } from './ActionIndex';
 
 const HEX: Record<string, number> = {
   0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9,
@@ -300,6 +302,18 @@ export class TileColorManager {
   private recolorTimes: [number, number][] = [];
   private recolorRecord: number = 0;
 
+  /**
+   * 超大静态谱面模式：没有任何 ColorTrack/RecolorTrack 时，所有砖共享同一
+   * 默认色/配置。67M 砖若仍分配 3 个 8B/项数组 + 逐段 fill，就是 1.3GB。
+   * 运行期个别砖的覆盖走稀疏 Map（RecolorTrack 只影响可见砖）。
+   */
+  private hugeMode = false;
+  private hugeTotalTiles = 0;
+  private hugeDefaultColor: { color: string; secondaryColor: string } | null = null;
+  private hugeDefaultConfig: TileColorConfig | null = null;
+  private hugeColorOverrides: Map<number, { color: string; secondaryColor: string }> | null = null;
+  private hugeConfigOverrides: Map<number, TileColorConfig> | null = null;
+
   // TweenColor semantics: Single/Stripes recolors ease
   // from the CURRENT displayed color to the target over the event duration.
   private colorFades: Map<number, TileColorFade> = new Map();
@@ -313,7 +327,6 @@ export class TileColorManager {
   initTileColors(): void {
     const totalTiles = this.levelData.tiles.length;
     const settings = this.levelData.settings;
-    const actions = this.levelData.actions || [];
 
     const defaultColor = settings.trackColor || 'debb7b';
     const defaultSecondary = settings.secondaryTrackColor || 'ffffff';
@@ -322,6 +335,64 @@ export class TileColorManager {
     const defaultPulse = settings.trackColorPulse || 'None';
     const defaultAnimDur = settings.trackColorAnimDuration || 2;
     const defaultPulseLen = settings.trackPulseLength || 10;
+
+    // 统一 actions 索引：不再为每个颜色类型各 filter 一遍全量 actions。
+    const actionIndex = getActionIndex(this.levelData);
+    const colorTrackEvents: any[] = [];
+    const justThisTileEvents: any[] = [];
+    actionIndex.forEach('ColorTrack', (e: any) => {
+      if (!isEventActive(e)) return;
+      if (e.justThisTile) justThisTileEvents.push(e);
+      else colorTrackEvents.push(e);
+    });
+    colorTrackEvents.sort((a: any, b: any) => a.floor - b.floor);
+    const recolorEvents: any[] = [];
+    actionIndex.forEach('RecolorTrack', (e: any) => {
+      if (isEventActive(e)) recolorEvents.push(e);
+    });
+
+    this.hugeTotalTiles = totalTiles;
+    this.hugeMode = totalTiles > HUGE_TILE_THRESHOLD &&
+      colorTrackEvents.length === 0 && justThisTileEvents.length === 0 && recolorEvents.length === 0;
+
+    if (this.hugeMode) {
+      // 无逐砖颜色事件：所有砖共享 settings 默认色。释放旧表的引用，
+      // 运行期覆盖只写 Map（通常只有屏幕内几百块砖）。
+      this.tileColors = [];
+      this.tileRecolorConfigs = [];
+      this.colorInfluencing = new Int32Array(0);
+      this.trackColorEvent = [];
+      this.recolorTimes = [];
+      this.recolorRecord = 0;
+      this.colorFades.clear();
+      this.volumePulseMap.clear();
+      this.hugeColorOverrides = null;
+      this.hugeConfigOverrides = null;
+
+      const shift = this.createShiftType(settings, 0);
+      const cfg: TileColorConfig = {
+        trackStyle: shift.floortype,
+        trackColorType: shift.onType,
+        trackColor: '#' + shift.colorString,
+        secondaryTrackColor: '#' + shift.seccolorString,
+        trackColorPulse: shift.pulsecal.type,
+        trackColorAnimDuration: shift.pulsecal.animationLength,
+        trackPulseLength: shift.pulsecal.pulseLength,
+        trackOpacity: shift.alpha,
+        trackGlowIntensity: shift.glowIntensity * 100,
+        startFloor: 0,
+      };
+      const rendered = this.getTileRenderer(0, 0, cfg);
+      this.hugeDefaultConfig = cfg;
+      this.hugeDefaultColor = { color: rendered.color, secondaryColor: rendered.bgcolor };
+      return;
+    }
+
+    this.hugeMode = false;
+    this.hugeDefaultColor = null;
+    this.hugeDefaultConfig = null;
+    this.hugeColorOverrides = null;
+    this.hugeConfigOverrides = null;
 
     // 数组复用：退出播放时会再次调用 initTileColors（Singularity 100 万砖），
     // 避免每次重新分配 3 个百万级数组。
@@ -340,10 +411,6 @@ export class TileColorManager {
     this.trackColorEvent[0] = this.createShiftType(settings, 0);
 
     // --- Non-justThisTile ColorTrack events, sorted by floor ---
-    const colorTrackEvents = actions
-      .filter((e: any) => e.eventType === 'ColorTrack' && !e.justThisTile && isEventActive(e))
-      .sort((a: any, b: any) => a.floor - b.floor);
-
     // 非 justThisTile 事件是"从 floor 起持续生效"：对任一砖 i，生效的是 floor <= i 的
     // 最后一个事件（后应用覆盖先应用）。按 floor 分段 [floor_k, floor_{k+1}) 填充即可，
     // 总写入 O(n)。原实现对每个事件 fill(floor, totalTiles)：1486 个 ColorTrack 在
@@ -364,9 +431,6 @@ export class TileColorManager {
     }
 
     // --- justThisTile ColorTrack events ---
-    const justThisTileEvents = actions.filter(
-      (e: any) => e.eventType === 'ColorTrack' && e.justThisTile && isEventActive(e)
-    );
     for (const event of justThisTileEvents) {
       const floor = event.floor;
       if (floor >= 0 && floor < totalTiles) {
@@ -410,10 +474,6 @@ export class TileColorManager {
     }
 
     // --- RecolorTrack events ---
-    const recolorEvents = actions.filter(
-      (e: any) => e.eventType === 'RecolorTrack' && isEventActive(e)
-    );
-
     for (const event of recolorEvents) {
       const shift = this.createShiftType(event, event.floor);
       this.trackColorEvent[eventOrder] = shift;
@@ -504,28 +564,58 @@ export class TileColorManager {
   }
 
   getTileColors(): { color: string; secondaryColor: string }[] {
-    return this.tileColors;
+    return this.hugeMode ? [] : this.tileColors;
   }
 
   getTileRecolorConfigs(): (TileColorConfig | null)[] {
-    return this.tileRecolorConfigs;
+    return this.hugeMode ? [] : this.tileRecolorConfigs;
+  }
+
+  /** 超大静态谱面的默认配置（供 Player 判断全局动画色类型）。 */
+  getDefaultRecolorConfig(): TileColorConfig | null {
+    if (this.hugeMode) return this.hugeDefaultConfig;
+    return this.tileRecolorConfigs[0] ?? null;
+  }
+
+  isHugeMode(): boolean {
+    return this.hugeMode;
   }
 
   getTileColor(index: number): { color: string; secondaryColor: string } | undefined {
+    if (this.hugeMode) {
+      if (index < 0 || index >= this.hugeTotalTiles) return undefined;
+      return this.hugeColorOverrides?.get(index) ?? this.hugeDefaultColor ?? undefined;
+    }
     return this.tileColors[index];
   }
 
   getTileRecolorConfig(index: number): TileColorConfig | null {
+    if (this.hugeMode) {
+      if (index < 0 || index >= this.hugeTotalTiles) return null;
+      return this.hugeConfigOverrides?.get(index) ?? this.hugeDefaultConfig;
+    }
     return this.tileRecolorConfigs[index];
   }
 
   setTileColor(index: number, color: string, bgcolor: string): void {
+    if (this.hugeMode) {
+      if (index < 0 || index >= this.hugeTotalTiles) return;
+      if (!this.hugeColorOverrides) this.hugeColorOverrides = new Map();
+      this.hugeColorOverrides.set(index, { color, secondaryColor: bgcolor });
+      return;
+    }
     if (index >= 0 && index < this.tileColors.length) {
       this.tileColors[index] = { color, secondaryColor: bgcolor };
     }
   }
 
   setTileRecolorConfig(index: number, config: TileColorConfig): void {
+    if (this.hugeMode) {
+      if (index < 0 || index >= this.hugeTotalTiles) return;
+      if (!this.hugeConfigOverrides) this.hugeConfigOverrides = new Map();
+      this.hugeConfigOverrides.set(index, config);
+      return;
+    }
     if (index >= 0 && index < this.tileRecolorConfigs.length) {
       this.tileRecolorConfigs[index] = config;
     }
@@ -561,7 +651,7 @@ export class TileColorManager {
 
 
   getTotalTiles(): number {
-    return this.tileColors.length;
+    return this.hugeMode ? this.hugeTotalTiles : this.tileColors.length;
   }
 
   setVolumePulseAmplitude(floor: number, amplitude: number): void {

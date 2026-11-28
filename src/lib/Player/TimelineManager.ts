@@ -3,6 +3,8 @@ import { getEasingFunction } from './WasmEasing';
 import { isEventActive, isFieldEnabled } from './EventUtils';
 import { debugLog } from './DebugLog';
 import type { TileBases } from './TileBases';
+import { buildActionIndex } from './ActionIndex';
+import type { ActionIndex } from './ActionIndex';
 
 /** 同一时刻的关键帧判定容差：谱面时间经过 BPM/pitch 换算后会有 KEY_EPS 级误差。 */
 const KEY_EPS = 1e-6;
@@ -94,6 +96,8 @@ export class TimelineManager {
     private totalTiles: number;
     // 几何拍数（原版 entryBeat），RepeatEvents Floor 模式角偏移用。
     private entryBeat: Float64Array = new Float64Array(0);
+    /** 与 Player 共用的 actions 类型索引（避免每个 handler 重扫全量 actions）。 */
+    private readonly actionsIndex: ActionIndex;
 
     private entryBeatOf(i: number): number {
         const v = this.entryBeat[i];
@@ -112,10 +116,12 @@ export class TimelineManager {
         bases: TileBases,
         totalTiles: number,
         settings?: any,
+        actionIndex?: ActionIndex,
     ) {
         this.tileStartTimes = tileStartTimes;
         this.tileBPM = tileBPM;
         this.totalTiles = totalTiles;
+        this.actionsIndex = actionIndex ?? buildActionIndex(actions);
         this.build(actions, bases, settings);
     }
 
@@ -133,20 +139,25 @@ export class TimelineManager {
 
         // 几何拍数（原版 entryBeat）：RepeatEvents Floor 模式算角偏移用，
         // 与 BPM/speed 变化无关（见 computeEntryBeats 注释）。
-        this.entryBeat = computeEntryBeats(this.tileStartTimes, this.tileBPM, this.totalTiles);
+        // 没有 Floor 模式 RepeatEvents 时不要分配 n×f64（67M 砖 = 536MB）。
+        let needsEntryBeat = false;
+        this.actionsIndex.forEach('RepeatEvents', (a) => {
+            if (isEventActive(a) && (a.repeatType ?? 'Beat') !== 'Beat') needsEntryBeat = true;
+        });
+        this.entryBeat = needsEntryBeat
+            ? computeEntryBeats(this.tileStartTimes, this.tileBPM, this.totalTiles)
+            : new Float64Array(0);
 
         const triggerEntries: { time: number; event: any }[] = [];
 
         // Collect MoveTrack events per floor, then sort by id to match apply order
         const perFloorMoveTrack: Map<number, any[]> = new Map();
-        for (const action of actions) {
-            if (!isEventActive(action)) continue;
-            if (action.eventType === 'MoveTrack') {
-                const floor = action.floor ?? 0;
-                if (!perFloorMoveTrack.has(floor)) perFloorMoveTrack.set(floor, []);
-                perFloorMoveTrack.get(floor)!.push(action);
-            }
-        }
+        this.actionsIndex.forEach('MoveTrack', (action) => {
+            if (!isEventActive(action)) return;
+            const floor = action.floor ?? 0;
+            if (!perFloorMoveTrack.has(floor)) perFloorMoveTrack.set(floor, []);
+            perFloorMoveTrack.get(floor)!.push(action);
+        });
         for (const [, evts] of perFloorMoveTrack) {
             evts.sort((a, b) => (a.id ?? Infinity) - (b.id ?? Infinity));
         }
@@ -158,9 +169,8 @@ export class TimelineManager {
         const repeatTable: Map<number, Map<string, {
             repetitions: number; interval: number; executeOnCurrentFloor: boolean; gapLength: number;
         }>> = new Map();
-        for (const action of actions) {
-            if (!isEventActive(action)) continue;
-            if (action.eventType !== 'RepeatEvents') continue;
+        this.actionsIndex.forEach('RepeatEvents', (action) => {
+            if (!isEventActive(action)) return;
             const floor = action.floor ?? 0;
             if (!repeatTable.has(floor)) repeatTable.set(floor, new Map());
             const sub = repeatTable.get(floor)!;
@@ -177,7 +187,7 @@ export class TimelineManager {
             for (const tag of tags) {
                 sub.set(tag, { repetitions, interval, executeOnCurrentFloor, gapLength });
             }
-        }
+        });
 
         for (const action of actions) {
             if (!isEventActive(action)) continue;
@@ -333,7 +343,7 @@ export class TimelineManager {
         }
 
         // Build Appear/Disappear keyframes AFTER MoveTrack so AnimateTrack wins on conflicts.
-        this.buildAnimateTrackKeyframes(actions, bases, settings, pitch);
+        this.buildAnimateTrackKeyframes(bases, settings, pitch);
 
         this._animatedTileIndices = this.computeAnimatedTileIndices();
         this.buildTileRanges();
@@ -1032,22 +1042,19 @@ export class TimelineManager {
     /* ── AnimateTrack (Appear/Disappear) ─────────────────────────── */
 
     private buildAnimateTrackKeyframes(
-        actions: any[],
         bases: TileBases,
         settings: any,
         pitch: number,
     ): void {
         const animateTrackEvents: { floor: number; event: any; id: number }[] = [];
-        for (const action of actions) {
-            if (!isEventActive(action)) continue;
-            if (action.eventType === 'AnimateTrack') {
-                animateTrackEvents.push({
-                    floor: action.floor ?? 0,
-                    event: action,
-                    id: action.id ?? Infinity,
-                });
-            }
-        }
+        this.actionsIndex.forEach('AnimateTrack', (action) => {
+            if (!isEventActive(action)) return;
+            animateTrackEvents.push({
+                floor: action.floor ?? 0,
+                event: action,
+                id: action.id ?? Infinity,
+            });
+        });
         animateTrackEvents.sort((a, b) => {
             if (a.floor !== b.floor) return a.floor - b.floor;
             return a.id - b.id;

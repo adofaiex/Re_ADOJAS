@@ -6,6 +6,7 @@ import { ArrowLeft, Settings, Save, Upload, Download, Music, Video, Image, Maxim
 import { SettingsModal } from "@/components/SettingsModal"
 import { FindDialog } from "@/components/FindDialog"
 import { ExportDialog } from "./ExportDialog"
+import { ZipLevelSelectDialog } from "./ZipLevelSelectDialog"
 import { DecorationEditorPanel } from "./DecorationEditorPanel"
 import { LoadingModal } from "@/components/LoadingModal"
 import { NotificationSystem } from "./NotificationSystem"
@@ -76,6 +77,8 @@ export default function EditorPage() {
     handleExportConfirm,
     exportDialogOpen,
     exportInfo,
+    zipLevelChoices,
+    handleZipLevelChoice,
     handlePlay,
     handleExitPlayMode,
     handleToggleManualPlay,
@@ -526,6 +529,15 @@ export default function EditorPage() {
         onCancel={handleExportCancel}
       />
 
+      {/* ZIP 内多谱面选择（不再自动按文件名挑） */}
+      <ZipLevelSelectDialog
+        isOpen={!!zipLevelChoices && zipLevelChoices.length > 0}
+        isDark={isDark}
+        options={zipLevelChoices ?? []}
+        onSelect={(path) => handleZipLevelChoice(path)}
+        onCancel={() => handleZipLevelChoice(null)}
+      />
+
       {/* Settings Modal */}
       <SettingsModal isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} />
 
@@ -564,9 +576,9 @@ export default function EditorPage() {
         </div>
       )}
 
-      {/* Loading Modal */}
+      {/* Loading Modal（ZIP 内选谱时让位给选择弹窗） */}
       <LoadingModal
-        isOpen={isLoading}
+        isOpen={isLoading && !zipLevelChoices}
         progress={loadingProgress}
         status={loadingStatus}
         detail={loadingDetail}

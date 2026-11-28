@@ -4,6 +4,7 @@ import { Parsers, Structure } from "adofai"
 import type { ILevelData } from "@/lib/Player/types"
 import { Player } from "@/lib/Player/Player"
 import { LargeFileParser } from "@/lib/LargeFileParser"
+import { buildHugeLevel } from "@/lib/HugeLevel"
 import type { HitsoundSynthStatus } from "@/lib/Player/HitsoundManager"
 import JSZip from "jszip"
 import { isAdojas, autoLoadAssets as adojasAutoLoadAssets, getLastFileDir } from "@/lib/fs"
@@ -147,6 +148,28 @@ export function useFileHandlers({
   const [exportDialogOpen, setExportDialogOpen] = useState(false)
   const [exportInfo, setExportInfo] = useState<{ hasAudio: boolean; assetCount: number } | null>(null)
 
+  // —— ZIP 内多谱面选择 ——
+  // 以前按 level/main/backup 优先级自动挑一个；多关卡压缩包会静默加载错谱面。
+  // 现在把 zip 内所有 .adofai 列给用户选（只有一个时仍直接加载）。
+  const [zipLevelChoices, setZipLevelChoices] = useState<Array<{ path: string; size: number }> | null>(null)
+  const zipChoiceResolveRef = useRef<((path: string | null) => void) | null>(null)
+
+  const chooseZipLevel = useCallback((choices: Array<{ path: string; size: number }>): Promise<string | null> => {
+    if (choices.length === 0) return Promise.resolve(null)
+    if (choices.length === 1) return Promise.resolve(choices[0].path)
+    setZipLevelChoices(choices)
+    return new Promise<string | null>((resolve) => {
+      zipChoiceResolveRef.current = resolve
+    })
+  }, [])
+
+  const handleZipLevelChoice = useCallback((path: string | null): void => {
+    setZipLevelChoices(null)
+    const resolve = zipChoiceResolveRef.current
+    zipChoiceResolveRef.current = null
+    resolve?.(path)
+  }, [])
+
   // 辅助函数：初始化玩家、分帧创建装饰物并合成打拍音
   const initializePlayerWithHitsounds = async (loadedLevel: any, isVeryLargeFile: boolean = false): Promise<void> => {
     const player = initializePlayer(loadedLevel)
@@ -200,25 +223,47 @@ export function useFileHandlers({
     setLoadingProgress(0)
 
     try {
-      // 创建大文件解析器
+      // 创建大文件解析器。angleData 直接写 Float32Array（67M 值谱面下，
+      // 旧路径每个数字都要拼一个 JS 字符串再 push 进 number[]）。
       const largeFileParser = new LargeFileParser((stage, percent) => {
         setLoadingStatus(getStageText(stage, t))
-        // 对于超大文件，解析进度 0-80%，对于普通大文件也是 0-80%
         setLoadingProgress(Math.round(percent * 0.8))
-      })
+      }, { angleDataTyped: true })
 
       // 解析文件
       const parsedData = largeFileParser.parse(arrayBuffer)
       console.log('[DEBUG] LargeFileParser result:', {
         hasAngleData: !!parsedData.angleData,
         angleDataLength: parsedData.angleData?.length,
+        typedAngleData: parsedData.angleData instanceof Float32Array,
         hasSettings: !!parsedData.settings,
         hasActions: !!parsedData.actions,
         actionsLength: parsedData.actions?.length
       })
 
-      // 使用解析后的数据创建 Level
-      const level = new ADOFAI.Level(parsedData, undefined, { compactTiles: COMPACT_TILES_THRESHOLD })
+      // 大物量快速组装：跳过 Level.load()/createTiles 的中间对象与临时数组。
+      if (parsedData.angleData instanceof Float32Array && parsedData.angleDataFull) {
+        setLoadingProgress(80)
+        setLoadingStatus(t("loading.buildingScene"))
+        const level = await buildHugeLevel(parsedData, {
+          onProgress: (fraction) => setLoadingProgress(80 + Math.round(fraction * 5)),
+        })
+
+        setLoadingProgress(85)
+        setLoadingStatus(t("loading.buildingScene"))
+        await initializePlayerWithHitsounds(level, isVeryLargeFile)
+        await adojasAutoLoad(level)
+
+        setLoadingProgress(100)
+        window.showNotification?.("success", t("editor.notifications.loadSuccess"))
+        setIsLoading(false)
+        setLoadingProgress(0)
+        setLoadingStatus("")
+        return
+      }
+
+      // 回退：没有 angleData 的超大文件（例如仅 pathData）
+      const level = new ADOFAI.Level(parsedData as any, undefined, { compactTiles: COMPACT_TILES_THRESHOLD })
 
       // 监听进度事件
       level.on("parse:progress", (progressEvent: ParseProgressEvent): void => {
@@ -381,51 +426,43 @@ export function useFileHandlers({
       const files = Object.keys(zip.files)
       console.log('[ZIP] Found files:', files)
 
-      // Find adofai file with priority
-      const adofaiPriority = [
-        // Custom names first (any non-standard name)
-        (f: string) => f.endsWith('.adofai') && !['level.adofai', 'main.adofai', 'backup.adofai'].includes(f.toLowerCase()),
-        // Standard names in order
-        (f: string) => f.toLowerCase() === 'level.adofai',
-        (f: string) => f.toLowerCase() === 'main.adofai',
-        (f: string) => f.toLowerCase() === 'backup.adofai',
-        // sub*.adofai pattern
-        (f: string) => /^sub\d*\.adofai$/i.test(f.split('/').pop() || ''),
-      ]
+      // 列出 zip 内所有 .adofai，让用户选择（只有 1 个时直接进入）。
+      const adofaiCandidates = files
+        .filter((f) => !zip.files[f]?.dir && f.toLowerCase().endsWith('.adofai'))
+        .map((path) => ({
+          path,
+          size: Number((zip.file(path) as any)?._data?.uncompressedSize) || 0,
+        }))
+        .sort((a, b) => a.path.localeCompare(b.path))
 
-      let adofaiFile: string | null = null
-      for (const matcher of adofaiPriority) {
-        const found = files.find(f => matcher(f))
-        if (found) {
-          adofaiFile = found
-          break
-        }
-      }
-
-      if (!adofaiFile) {
+      if (adofaiCandidates.length === 0) {
         throw new Error('No .adofai file found in ZIP')
       }
 
+      setLoadingStatus(t("loading.chooseLevel"))
+      const picked = await chooseZipLevel(adofaiCandidates)
+      if (!picked) {
+        // 用户取消选择：关闭加载状态，不改变当前谱面。
+        setIsLoading(false)
+        setLoadingProgress(0)
+        setLoadingStatus("")
+        return
+      }
+
+      const adofaiFile = picked
       console.log('[ZIP] Using adofai file:', adofaiFile)
       setLoadingProgress(10)
       setLoadingStatus(t("loading.parsingLevel"))
 
-      // Extract and parse the adofai file
-      const adofaiContent = await zip.file(adofaiFile)?.async('string')
-      if (!adofaiContent) {
+      // Extract as bytes: a >90MB adofai must not be decoded into one JS string
+      // (V8 max string length; StringParser also builds a 67M-element number[]).
+      const adofaiBytes = await zip.file(adofaiFile)?.async('uint8array')
+      if (!adofaiBytes) {
         throw new Error('Failed to extract adofai file')
       }
+      const isHugeAdofai = adofaiBytes.length > VERY_LARGE_FILE_THRESHOLD
 
-      // Parse the level
-      const level = new ADOFAI.Level(adofaiContent, parser, { compactTiles: COMPACT_TILES_THRESHOLD })
-
-      level.on("parse:progress", (progressEvent: ParseProgressEvent): void => {
-        setLoadingProgress(10 + Math.round(progressEvent.percent * 0.5))
-        setLoadingStatus(getStageText(progressEvent.stage, t))
-      updateProgressDetail(progressEvent.current, progressEvent.total)
-      })
-
-      level.on("load", async (loadedLevel: any): Promise<void> => {
+      const finishLoadedLevel = async (loadedLevel: any, isVeryLarge: boolean = false): Promise<void> => {
         loadedLevel.on("parse:progress", (progressEvent: ParseProgressEvent): void => {
           setLoadingProgress(10 + Math.round(progressEvent.percent * 0.5))
           setLoadingStatus(getStageText(progressEvent.stage, t))
@@ -437,7 +474,7 @@ export function useFileHandlers({
         setLoadingStatus(t("loading.buildingScene"))
 
         // Initialize player and synthesize hitsounds
-        await initializePlayerWithHitsounds(loadedLevel)
+        await initializePlayerWithHitsounds(loadedLevel, isVeryLarge)
 
         setLoadingProgress(70)
 
@@ -643,8 +680,40 @@ export function useFileHandlers({
         setIsLoading(false)
         setLoadingProgress(0)
         setLoadingStatus("")
-      })
+      }
 
+      if (isHugeAdofai) {
+        // 大物量 ZIP：typed 字节解析 + 紧凑 Level 直接组装，完全不经过
+        // JS 字符串 / StringParser / Level.load()。
+        const hugeParser = new LargeFileParser((stage, percent) => {
+          setLoadingStatus(getStageText(stage, t))
+          setLoadingProgress(10 + Math.round(percent * 0.45))
+        }, { angleDataTyped: true })
+        const parsed = hugeParser.parse(
+          (adofaiBytes.byteOffset === 0 && adofaiBytes.byteLength === adofaiBytes.buffer.byteLength
+            ? adofaiBytes.buffer
+            : adofaiBytes.slice().buffer) as ArrayBuffer,
+        )
+        if (!(parsed.angleData instanceof Float32Array) || !parsed.angleDataFull) {
+          throw new Error('Large adofai has no angleData (pathData-only huge levels are not supported yet)')
+        }
+        setLoadingProgress(56)
+        setLoadingStatus(t("loading.buildingScene"))
+        const hugeLevel = await buildHugeLevel(parsed, {
+          onProgress: (fraction) => setLoadingProgress(56 + Math.round(fraction * 4)),
+        })
+        await finishLoadedLevel(hugeLevel, true)
+        return
+      }
+
+      const adofaiContent = new TextDecoder('utf-8').decode(adofaiBytes)
+      const level = new ADOFAI.Level(adofaiContent, parser, { compactTiles: COMPACT_TILES_THRESHOLD })
+      level.on("parse:progress", (progressEvent: ParseProgressEvent): void => {
+        setLoadingProgress(10 + Math.round(progressEvent.percent * 0.5))
+        setLoadingStatus(getStageText(progressEvent.stage, t))
+        updateProgressDetail(progressEvent.current, progressEvent.total)
+      })
+      level.on("load", (loadedLevel: any) => { void finishLoadedLevel(loadedLevel, false) })
       await level.load()
 
     } catch (error) {
@@ -1103,6 +1172,8 @@ export function useFileHandlers({
     handleExportCancel,
     handleExportConfirm,
     exportDialogOpen,
-    exportInfo
+    exportInfo,
+    zipLevelChoices,
+    handleZipLevelChoice
   }
 }

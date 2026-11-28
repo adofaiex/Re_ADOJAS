@@ -46,6 +46,9 @@ import { getIconTypeIndex, getTwirlTexture, getSetSpeedTexture, IconType, buildI
 import Stats from 'three/examples/jsm/libs/stats.module.js';
 import type { Bloom, Flash, RecolorTrack } from 'adofai/event';
 import { Level } from 'adofai';
+import { HITSOUND_SYNTH_TILE_LIMIT, HUGE_TILE_THRESHOLD, SPATIAL_INDEX_TILE_LIMIT } from '../PerfLimits';
+import { getActionIndex } from './ActionIndex';
+import type { ActionIndex } from './ActionIndex';
 
 /** 全屏背景（图/视频）相对视口的外扩余量，避免边缘接缝。 */
 const BG_OVERSCAN = 1.02;
@@ -170,15 +173,30 @@ export class Player implements IPlayer {
   // Tile Management
   private tiles: Map<string, Mesh> = new Map();
   private visibleTiles: Set<string> = new Set();
+  /** 上一帧还没建完可见砖：即使相机静止也要继续补，否则永远只显示 256 块。 */
+  private _visibleRefreshPending = false;
   private tileVisible: Uint8Array = new Uint8Array(0); // O(1) visibility check, avoids string allocation
   private lastAnimatedCamRotation: number = 0; // cache to skip sprite rotation when camera hasn't turned
   private _tilesWithAnimatedColor: Set<number> | null = null; // tiles needing per-frame color update
+  /** 超大静态谱面的全局动画色（Glow/Rainbow…）：所有砖同色，不建 67M 元素 Set。 */
+  private _allTilesAnimatedColor = false;
+  /** 超大谱面的 Glow/Rainbow 逐帧更新节流（每 2 帧一次，肉眼无差）。 */
+  private _animatedColorFrame = 0;
   private _anyTileHasSpriteChild: boolean = false; // fast skip when no tiles have sprites
   private tileLimit: number = 0;
 
   // Dirty tile tracking: only tiles in this set get their instanced mesh synced.
   // Most tiles are static each frame — this avoids iterating all visible tiles.
   private dirtyTiles: Set<number> = new Set();
+  /** 纯实例快路径创建的砖（离开视野时必须 removeTile，否则实例表无限增长）。 */
+  private fastTileIndices: Set<number> = new Set();
+  // 超大谱面快速实例化路径的临时对象（不建每砖 Mesh）。
+  private _fastPos = new Vector3();
+  private _fastRot = new Euler();
+  private _fastScale = new Vector3(1, 1, 1);
+  private _fastDefaultConfig: TileColorConfig | null = null;
+  private _fastDefaultColor: { color: string; secondaryColor: string } | null = null;
+  private _fastUsesPositionTransform = false;
   /** 被 MoveTrack/PositionTrack 移动过的砖块（原始位置可能不在视野内，需按当前位置单独判定可见性） */
   private _movedTiles: Set<number> = new Set();
 
@@ -313,14 +331,13 @@ export class Player implements IPlayer {
   private onManualCorrect: (() => void) | null = null;
 
   // Precalculated rotations and timing
-  private cumulativeRotations: Float64Array = new Float64Array(0);
   private totalLevelRotation: number = 0;
 
   private tileStartTimes: Float64Array = new Float64Array(0);
 
   // Cached resolved absolute directions (angleData with 999s resolved via backtracking)
   private resolvedTileDirections: Float32Array | null = null;
-  private tileDurations: Float64Array = new Float64Array(0);
+  private tileDurations: Float32Array = new Float32Array(0);
   private tileExtraRotations: Float32Array = new Float32Array(0);
   private tileIsCW: Uint8Array = new Uint8Array(0);
   private tileBPM: Float32Array = new Float32Array(0);
@@ -350,6 +367,9 @@ export class Player implements IPlayer {
   private tilePlanetEase: string[] = [];
   private tilePlanetEaseParts: Float32Array = new Float32Array(0);
   private tilePlanetEaseBehavior: string[] = [];
+  private planetEaseDefault: string = 'Linear';
+  private planetEasePartsDefault: number = 1;
+  private planetEaseBehaviorDefault: string = 'Mirror';
   // Pause 事件的“角度校准”（隐性缓速）：校准偏移（弧度）与缓入时长（秒）
   private tilePauseOffset: Float32Array = new Float32Array(0);
   private tilePauseTweenDuration: Float32Array = new Float32Array(0);
@@ -462,8 +482,12 @@ export class Player implements IPlayer {
    * 编辑/预览模式下不启用（Infinity），保证任意 seek 都能看到轨道。
    */
   private static readonly VISIBLE_INDEX_WINDOW = 4096;
+  /** 超大谱面（直线段可能同时有上万块砖）放宽索引窗口；仍有上限避免重叠谱面爆炸。 */
+  private static readonly HUGE_VISIBLE_INDEX_WINDOW = 32768;
   /** 每帧最多新建多少块砖的 mesh（超出顺延到下一帧；高速段肉眼不可见）。 */
   private static readonly MAX_NEW_TILES_PER_FRAME = 256;
+  /** 实例化模式（大物量）下每帧的硬上限；实际还受 8ms 时间预算约束。 */
+  private static readonly MAX_NEW_TILES_PER_FRAME_INSTANCED = 8192;
   /** 上次执行砖缓存清理的时间戳（限流用；超高速段不必每帧清理）。 */
   private _lastTileCacheCleanup: number = 0;
   /** 实例化模式下所有砖共用的隐藏材质（砖 mesh 本身不渲染，只作状态载体/编辑器拾取）。 */
@@ -495,9 +519,25 @@ export class Player implements IPlayer {
 
   private music: IMusic = new HTMLAudioMusic();
 
+  private readonly actionIndex: ActionIndex;
+  /** 超大谱面：跳过若干"每砖都要跑一遍"但随后会被 PositionTrackManager 覆盖的计算。 */
+  private readonly isHugeLevel: boolean;
+
   constructor(levelData: Level, rendererType: 'webgl' | 'webgpu' = 'webgpu', opts?: { deferDecorations?: boolean }) {
     this.rendererType = rendererType;
     this.levelData = levelData;
+    const __perfTiles = levelData.tiles?.length ?? 0;
+    this.isHugeLevel = __perfTiles > HUGE_TILE_THRESHOLD;
+    const __perfT0 = performance.now();
+    const __perfMark = (label: string): void => {
+      if (__perfTiles > HUGE_TILE_THRESHOLD) {
+        console.log(`[Player:load] ${label} +${Math.round(performance.now() - __perfT0)}ms`);
+      }
+    };
+    __perfMark('start');
+    // 所有 handler 共用一次 actions 扫描结果（类型 -> Uint32Array 索引）。
+    this.actionIndex = getActionIndex(levelData);
+    __perfMark('actionIndex');
 
     // Song pitch drives camera follow speed and judging (settings.pitch is percent).
     if (levelData.settings?.pitch !== undefined) {
@@ -513,10 +553,14 @@ export class Player implements IPlayer {
     
     // Initialize tile color manager
     this.tileColorManager = new TileColorManager(levelData);
+    __perfMark('tileColorManager');
 
     // Calculate basic tile positions (without PositionTrack) first
     // This is needed because we skipped ADOFAI-JS's calculateTilePosition()
-    this.calculateBasicTilePositions();
+    // 超大谱面跳过：PositionTrackManager.computeTransforms 稍后会一次性写入
+    // 最终位置（含 base + 事件），这里再算一遍 base 纯属重复 67M 循环。
+    if (!this.isHugeLevel) this.calculateBasicTilePositions();
+    __perfMark('basicPositions');
 
     // 解析 ScaleMargin 事件：判定窗口倍率（floor.marginScale = scale/100，从事件 floor 起继承）
     this.buildTileMarginScales();
@@ -526,6 +570,7 @@ export class Player implements IPlayer {
     this.buildTileRadiusScales();
     // 解析 Hold 事件：每砖 holdLength（官方 scnGame 1297）
     this.buildHoldLengths();
+    __perfMark('tileFlags');
 
     // Initialize position track manager
     this.positionTrackManager = new PositionTrackManager(levelData);
@@ -534,9 +579,16 @@ export class Player implements IPlayer {
     if (this.levelData.actions) {
       const tileCount = this.levelData.tiles?.length ?? 0;
       this.twirlAt = new Uint8Array(tileCount);
-      // 逐砖 hitsound 表：先全填 HS_NO_TYPE，遇到 SetHitsound 再就地写入。
-      this.hsTypeId = new Uint8Array(tileCount).fill(HS_NO_TYPE);
-      this.hsVolume = new Float32Array(tileCount);
+      // 逐砖 hitsound 表：只有谱面真的含 SetHitsound 时才分配。
+      // 67M 砖的谱面若没有该事件，两份表（67MB+268MB）完全是常量。
+      const hasSetHitsound = this.actionIndex.hasType('SetHitsound');
+      if (hasSetHitsound) {
+        this.hsTypeId = new Uint8Array(tileCount).fill(HS_NO_TYPE);
+        this.hsVolume = new Float32Array(tileCount);
+      } else {
+        this.hsTypeId = new Uint8Array(0);
+        this.hsVolume = new Float32Array(0);
+      }
       const compactTilesForTwirl = isCompactTiles(this.levelData.tiles);
       if (compactTilesForTwirl) {
         // 紧凑模式：库已把 Twirl 事件剥离（省几百 MB），方向信息在 store.twirl 差分里。
@@ -593,8 +645,11 @@ export class Player implements IPlayer {
       });
     }
 
+    __perfMark('actionsLoop');
+
     // SetPlanetRotation：解析逐砖继承的星球旋转缓速（ease/easeParts/easePartBehavior）
     this.buildTilePlanetEase();
+    __perfMark('planetEase');
 
     // Initialize HitsoundManager
     // Default type is used as fallback when no per-tile override exists
@@ -602,6 +657,7 @@ export class Player implements IPlayer {
     const defaultHitsoundType = (!rawHitsound || rawHitsound === 'None' ? 'Kick' : rawHitsound) as HitsoundType;
     console.log('[Player] Initializing HitsoundManager, default type:', defaultHitsoundType);
     this.hitsoundManager = new HitsoundManager(defaultHitsoundType, 100);
+    __perfMark('hitsoundManager');
 
     // Initialize Three.js components
     this.scene = new Scene();
@@ -615,6 +671,7 @@ export class Player implements IPlayer {
       (shapeKey: string) => this.generateGeometryFromShapeKey(shapeKey),
       true // Enable instancing
     );
+    __perfMark('instancedManager');
 
     // Load tile texture overlay (used for Standard track style)
     this.loadTileTexture();
@@ -626,49 +683,73 @@ export class Player implements IPlayer {
             this.instancedMeshManager.setIconAtlas(atlas, ICON_TYPES.length, 0.44);
         }
     }).catch(e => console.warn('[Player] Icon atlas build failed:', e));
-    
+    __perfMark('textures');
+
     // Set background color from level settings
     const bgColor = this.levelData.settings?.backgroundColor || '000000';
     this.scene.background = new Color(this.formatHexColor(bgColor));
 
     // ADOUAC ScreenTimeline.UsesHallOfMirrors：谱面里只要出现（启用的）HOM 事件，
     // 从第一帧起就要持续 CaptureHistory，不能等到事件真正生效才开始存。
-    this.homEverUsed = Array.isArray(this.levelData.actions)
-      && this.levelData.actions.some((a: any) => a?.eventType === 'HallOfMirrors' && isEventActive(a));
+    this.homEverUsed = this.actionIndex.hasActive('HallOfMirrors');
     
     // Initialize video settings
     this.videoOffset = this.levelData.settings?.vidOffset || 0;
 
     // Append extra tile at the end
     this.appendExtraTile();
+    __perfMark('appendExtra');
 
     // Re-initialize position track manager with updated tiles (including extra tile)
     this.positionTrackManager = new PositionTrackManager(levelData);
+    __perfMark('ptmConstruct');
 
     // Update levelData.tiles with final positions (including PositionTrack offsets).
     // 紧凑版：结果在 typed array 里，原地写回 tile.position，避免 100 万级 Map/Vector。
     this.positionTrackManager.computeTransforms(this.isEditorMode);
+    __perfMark('ptmCompute');
     this.positionTrackManager.copyTo(this.tilePositions);
     this._tileOffsetsApplied = false;
     if (!isCompactTiles(this.levelData.tiles)) {
       this.positionTrackManager.applyPositionsToTiles(this.levelData.tiles);
     }
+    __perfMark('positionTrack');
 
     // Initialize tile colors from settings (now after appendExtraTile)
     this.tileColorManager.initTileColors();
+    __perfMark('initTileColors');
+    if (this.tileColorManager.isHugeMode()) {
+      this._fastDefaultConfig = this.tileColorManager.getDefaultRecolorConfig();
+      this._fastDefaultColor = this.tileColorManager.getTileColor(0) ?? null;
+    }
+    this.actionIndex.forEach('PositionTrack', (a) => {
+      if (a.rotation !== undefined && a.rotation !== null) this._fastUsesPositionTransform = true;
+      if (a.scale !== undefined && a.scale !== null) this._fastUsesPositionTransform = true;
+      if (a.opacity !== undefined && a.opacity !== null) this._fastUsesPositionTransform = true;
+      if (a.stickToFloors !== undefined) this._fastUsesPositionTransform = true;
+    });
 
     // Pre-compute which tiles have animated color types (avoids visibleTiles iteration)
     this._tilesWithAnimatedColor = new Set<number>();
+    this._allTilesAnimatedColor = false;
     const animConfigs = this.tileColorManager.getTileRecolorConfigs();
-    for (let i = 0; i < animConfigs.length; i++) {
-      const c = animConfigs[i];
-      if (c && ['Glow', 'Blink', 'Rainbow', 'Volume'].includes(c.trackColorType)) {
-        this._tilesWithAnimatedColor.add(i);
+    const defaultAnimatedCfg = this.tileColorManager.getDefaultRecolorConfig();
+    if (this.tileColorManager.isHugeMode() && defaultAnimatedCfg &&
+        ['Glow', 'Blink', 'Rainbow', 'Volume'].includes(defaultAnimatedCfg.trackColorType)) {
+      // 67M 砖逐个 Set.add 会直接触发 "Set maximum size exceeded"。
+      this._allTilesAnimatedColor = true;
+    } else {
+      for (let i = 0; i < animConfigs.length; i++) {
+        const c = animConfigs[i];
+        if (c && ['Glow', 'Blink', 'Rainbow', 'Volume'].includes(c.trackColorType)) {
+          this._tilesWithAnimatedColor.add(i);
+        }
       }
     }
 
     // Calculate cumulative rotations
     this.calculateCumulativeRotations();
+    __perfMark('cumulative');
     // Pause 角度校准必须在 calculateCumulativeRotations 之后：
     // buildPauseTweens 要读 tileStartAngle / tileTotalAngle / tileIsCW / tileBPM，
     // 之前提前调用时这些数组还都是空的，算出的回正量全是 0（表现为球不校准/偏角）。
@@ -681,6 +762,7 @@ export class Player implements IPlayer {
     this.buildHoldRenderers();
     // MultiPlanet：为球数变多的砖建流动虚线多边形（到达后淡出）
     this.buildMultiPlanetIndicators();
+    __perfMark('eventBuilders');
     // 顶点灰色占位行星用灰色染色的行星贴图；解码完成后重建指示器换上贴图
     void ensureTintedPlanetTexture(0x808080).then((tex) => {
       if (!this.levelData) return;
@@ -702,7 +784,9 @@ export class Player implements IPlayer {
       bases,
       this.levelData.tiles.length,
       this.levelData.settings,
+      this.actionIndex,
     );
+    __perfMark('timeline');
 
     // Update camera controller with calculated values
     this.cameraController = new CameraController(levelData, this.tileStartTimes, this.tileBPM, this.tilePositions);
@@ -723,6 +807,7 @@ export class Player implements IPlayer {
       this.tileBPM,
       this.tilePositions
     );
+    __perfMark('decorationManager');
     // Object(Floor) 装饰的颜色类型/脉冲复用主 TileColorManager 的颜色模型
     this.decorationManager.tileColorManager = this.tileColorManager;
     // Object(Floor) 的旋转图标（Swirl/Twirl）朝向复用普通砖的图标逻辑
@@ -1186,6 +1271,27 @@ export class Player implements IPlayer {
     };
     // 运行时状态快照（排查 canvas 卡死）：冻结时在控制台执行 __adojasState()。
     (window as any).__adojasState = () => this.debugState();
+    (window as any).__adojasTiming = (from = 0, to = 10) => {
+      const lo = Math.max(0, Math.floor(from));
+      const hi = Math.min(this.tileStartTimes.length - 1, Math.floor(to));
+      const out: any[] = [];
+      for (let i = lo; i <= hi; i++) {
+        out.push({
+          i,
+          start: this.tileStartTimes[i],
+          dur: this.tileDurations[i],
+          bpm: this.tileBPM[i],
+          cw: this.tileIsCW[i],
+          relAngle: tileAngleOr(this.levelData.tiles, i, 180),
+          totalAngle: this.tileTotalAngle[i],
+          extra: this.tileExtraRotations[i],
+          startAngle: this.tileStartAngle[i],
+          pauseOff: this.tilePauseOffset[i],
+          pauseDur: this.tilePauseTweenDuration[i],
+        });
+      }
+      return out;
+    };
     (window as any).__adojasTileTimeline = (index: number) => ({
       keys: this.timelineManager?.debugKeyframes(`tile:${index}`) ?? '',
       start: this.tileStartTimes[index] ?? null,
@@ -1199,6 +1305,14 @@ export class Player implements IPlayer {
       const timeMs = this.getTileTimeMs(i);
       this.seekTo(timeMs, visualOnly);
       return { floor: i, timeMs, elapsedMs: this.elapsedTime };
+    };
+    // 调试：直接跳到某砖并开始播放（观察高速段可见砖/帧率）。
+    (window as any).__adojasPlayFloor = (floor: number) => {
+      const i = Math.max(0, Math.min(this.tileCount - 1, Math.floor(Number(floor) || 0)));
+      const timeMs = this.getTileTimeMs(i);
+      this.seekTo(timeMs, false);
+      this.startPlay(timeMs);
+      return { floor: i, timeMs };
     };
     (window as any).__adojasBG = () => ({
       enabled: this.backgroundPassEnabled,
@@ -1530,21 +1644,23 @@ export class Player implements IPlayer {
   /** 该砖块当前的 marginScale（ScaleMargin 事件，scale/100，从事件 floor 起继承）。 */
   private buildTileMarginScales(): void {
     const n = this.levelData.tiles?.length ?? 0;
-    this.tileMarginScales = new Float32Array(n).fill(1);
     const actions = this.levelData.actions;
-    if (!actions || n === 0) return;
-
     // 按 floor 升序收集 ScaleMargin 事件
     const events: { floor: number; scale: number }[] = [];
-    for (let i = 0; i < actions.length; i++) {
-      const a = actions[i];
-      if (a?.eventType === 'ScaleMargin' && isEventActive(a)) {
+    if (actions && n > 0) {
+      this.actionIndex.forEach('ScaleMargin', (a) => {
+        if (!isEventActive(a)) return;
         const floor = Math.max(0, Math.floor(a.floor ?? 0));
         const scale = (typeof a.scale === 'number' ? a.scale : 100) / 100;
         events.push({ floor, scale });
-      }
+      });
     }
-    if (events.length === 0) return;
+    if (events.length === 0) {
+      // 无事件 = 全部为 1；不要为 67M 砖分配 268MB 的常量数组。
+      this.tileMarginScales = new Float32Array(0);
+      return;
+    }
+    this.tileMarginScales = new Float32Array(n).fill(1);
     events.sort((x, y) => x.floor - y.floor);
 
     let current = 1;
@@ -1571,15 +1687,12 @@ export class Player implements IPlayer {
    */
   private buildHideFlags(): void {
     const n = this.levelData.tiles?.length ?? 0;
-    this.tileHideJudgment = new Uint8Array(n);
-    this.tileHideIcon = new Uint8Array(n);
     const actions = this.levelData.actions;
-    if (!actions || n === 0) return;
 
     const events: { floor: number; hideJudgment: boolean; hideIcon: boolean }[] = [];
-    for (let i = 0; i < actions.length; i++) {
-      const a = actions[i];
-      if (a?.eventType === 'Hide' && isEventActive(a)) {
+    if (actions && n > 0) {
+      this.actionIndex.forEach('Hide', (a) => {
+        if (!isEventActive(a)) return;
         events.push({
           floor: Math.max(0, Math.floor(a.floor ?? 0)),
           // 这两个字段谱面里既可能是布尔，也可能是 "Enabled"/"Disabled" 字符串。
@@ -1588,9 +1701,15 @@ export class Player implements IPlayer {
           hideJudgment: isEnabled(a.hideJudgment, false),
           hideIcon: isEnabled(a.hideTileIcon, false),
         });
-      }
+      });
     }
-    if (events.length === 0) return;
+    if (events.length === 0) {
+      this.tileHideJudgment = new Uint8Array(0);
+      this.tileHideIcon = new Uint8Array(0);
+      return;
+    }
+    this.tileHideJudgment = new Uint8Array(n);
+    this.tileHideIcon = new Uint8Array(n);
     events.sort((x, y) => x.floor - y.floor);
 
     let hj = false;
@@ -1618,19 +1737,22 @@ export class Player implements IPlayer {
    */
   private buildTileRadiusScales(): void {
     const n = this.levelData.tiles?.length ?? 0;
-    this.tileRadiusScale = new Float32Array(n).fill(1);
     const actions = this.levelData.actions;
-    if (!actions || n === 0) return;
     const events: { floor: number; scale: number }[] = [];
-    for (const a of actions) {
-      if (a?.eventType === 'ScaleRadius' && isEventActive(a)) {
+    if (actions && n > 0) {
+      this.actionIndex.forEach('ScaleRadius', (a) => {
+        if (!isEventActive(a)) return;
         events.push({
           floor: Math.max(0, Math.floor(a.floor ?? 0)),
           scale: (typeof a.scale === 'number' ? a.scale : 100) / 100,
         });
-      }
+      });
     }
-    if (events.length === 0) return;
+    if (events.length === 0) {
+      this.tileRadiusScale = new Float32Array(0);
+      return;
+    }
+    this.tileRadiusScale = new Float32Array(n).fill(1);
     events.sort((x, y) => x.floor - y.floor);
     let cur = 1;
     let idx = 0;
@@ -1651,13 +1773,21 @@ export class Player implements IPlayer {
    */
   private buildHoldLengths(): void {
     const n = this.levelData.tiles?.length ?? 0;
+    const actions = this.levelData.actions;
+    const holds: any[] = [];
+    if (actions && n > 0) {
+      this.actionIndex.forEach('Hold', (a) => holds.push(a));
+    }
+    if (holds.length === 0) {
+      this.tileHoldLength = new Int16Array(0);
+      this.tileHoldDistance = new Float32Array(0);
+      this.tileHoldMult = new Float32Array(0);
+      return;
+    }
     this.tileHoldLength = new Int16Array(n).fill(-1);
     this.tileHoldDistance = new Float32Array(n);
     this.tileHoldMult = new Float32Array(n).fill(1);
-    const actions = this.levelData.actions;
-    if (!actions) return;
-    for (const a of actions) {
-      if (a?.eventType !== 'Hold') continue;
+    for (const a of holds) {
       const floor = Math.max(0, Math.floor(a.floor ?? 0));
       if (floor < 0 || floor >= n - 1) continue; // 需要有下一砖
       const duration = typeof a.duration === 'number' ? Math.trunc(a.duration) : -1;
@@ -1681,9 +1811,22 @@ export class Player implements IPlayer {
     // 幂等：同一次 copyTo 之后只允许叠加一次（长按偏移被重复叠加会与 PositionTrack 冲突）
     if (this._tileOffsetsApplied) return;
     const n = tileCountOf(this.levelData.tiles);
-    this.radiusOffsetX = new Float64Array(n);
-    this.radiusOffsetY = new Float64Array(n);
     if (n < 2) return;
+
+    // 没有 ScaleRadius 也没有 Hold：偏移恒为 0。旧实现仍会先分配
+    // 2×n Float64（67M 砖 = 1.07GB），然后在循环里才发现没有偏移可写。
+    if (this.tileRadiusScale.length === 0 && this.tileHoldDistance.length === 0) {
+      this.positionTrackManager?.setFinalPositions(this.tilePositions.x, this.tilePositions.y);
+      this._tileOffsetsApplied = true;
+      return;
+    }
+
+    this.radiusOffsetX = this.tileRadiusScale.length > 0
+      ? new Float64Array(n)
+      : new Float64Array(0);
+    this.radiusOffsetY = this.tileRadiusScale.length > 0
+      ? new Float64Array(n)
+      : new Float64Array(0);
 
     // 是否有任何偏移会真正写入（没有就不分离，保持与 PositionTrackManager 共享的
     // 位置数组，百万砖谱面省一份常驻拷贝）。
@@ -1704,9 +1847,12 @@ export class Player implements IPlayer {
       this.tilePositions.y = py;
     }
 
-    let any = false;
-    for (let i = 1; i < n; i++) {
-      if (this.tileRadiusScale[i] !== 1) { any = true; break; }
+    let any = this.tileRadiusScale.length > 0;
+    if (any) {
+      any = false;
+      for (let i = 1; i < n; i++) {
+        if ((this.tileRadiusScale[i] ?? 1) !== 1) { any = true; break; }
+      }
     }
 
     if (any) {
@@ -1777,10 +1923,8 @@ export class Player implements IPlayer {
    */
   private buildScalePlanetEvents(): void {
     this.scalePlanetEvents = [];
-    const actions = this.levelData.actions;
-    if (!actions) return;
-    for (const a of actions) {
-      if (a?.eventType !== 'ScalePlanets') continue;
+    if (!this.levelData.actions) return;
+    this.actionIndex.forEach('ScalePlanets', (a) => {
       const floor = Math.max(0, Math.floor(a.floor ?? 0));
       const bpm = this.tileBPM[floor] || this.levelData.settings.bpm || 100;
       const beats = typeof a.duration === 'number' ? a.duration : 0;
@@ -1793,7 +1937,7 @@ export class Player implements IPlayer {
         ids, // 空数组 = All（当前激活的全部行星）
         ease: typeof a.ease === 'string' ? a.ease : 'Linear',
       });
-    }
+    });
     this.scalePlanetEvents.sort((x, y) => x.start - y.start);
   }
 
@@ -1882,7 +2026,8 @@ export class Player implements IPlayer {
   private buildMultiPlanetIndicators(): void {
     this.disposeMultiPlanetIndicators();
     const n = tileCountOf(this.levelData.tiles);
-    if (n === 0 || this.tileNumPlanets.length === 0) return;
+    // 没有 MultiPlanet 事件时全谱都是 2 星；旧实现仍会扫 67M 砖找变化。
+    if (n === 0 || this.tileNumPlanets.length === 0 || !this.actionIndex.hasActive('MultiPlanet')) return;
     for (let i = 0; i < n; i++) {
       const oldN = i > 0 ? (this.tileNumPlanets[i - 1] || 2) : 2;
       const newN = this.tileNumPlanets[i] || 2;
@@ -2016,10 +2161,6 @@ export class Player implements IPlayer {
    */
   private buildTilePlanetEase(): void {
     const n = this.levelData.tiles?.length ?? 0;
-    this.tilePlanetEase = new Array(n).fill('Linear');
-    this.tilePlanetEaseParts = new Float32Array(n).fill(1);
-    this.tilePlanetEaseBehavior = new Array(n).fill('Mirror');
-    if (n === 0) return;
 
     const s: any = this.levelData.settings || {};
     let ease: string = typeof s.planetEase === 'string' ? s.planetEase : 'Linear';
@@ -2028,16 +2169,28 @@ export class Player implements IPlayer {
 
     const actions = this.levelData.actions;
     const byFloor = new Map<number, any[]>();
-    if (actions) {
-      for (let i = 0; i < actions.length; i++) {
-        const a = actions[i];
-        if (a?.eventType === 'SetPlanetRotation') {
-          const floor = Math.max(0, Math.floor(a.floor ?? 0));
-          if (!byFloor.has(floor)) byFloor.set(floor, []);
-          byFloor.get(floor)!.push(a);
-        }
-      }
+    if (actions && n > 0) {
+      this.actionIndex.forEach('SetPlanetRotation', (a) => {
+        const floor = Math.max(0, Math.floor(a.floor ?? 0));
+        if (!byFloor.has(floor)) byFloor.set(floor, []);
+        byFloor.get(floor)!.push(a);
+      });
     }
+
+    this.planetEaseDefault = ease;
+    this.planetEasePartsDefault = parts;
+    this.planetEaseBehaviorDefault = behavior;
+    if (n === 0 || byFloor.size === 0) {
+      // 全部砖使用同一 settings 默认值；读取端回退到 *_Default 字段。
+      this.tilePlanetEase = [];
+      this.tilePlanetEaseParts = new Float32Array(0);
+      this.tilePlanetEaseBehavior = [];
+      return;
+    }
+
+    this.tilePlanetEase = new Array(n).fill(ease);
+    this.tilePlanetEaseParts = new Float32Array(n).fill(parts);
+    this.tilePlanetEaseBehavior = new Array(n).fill(behavior);
 
     for (let i = 0; i < n; i++) {
       const evs = byFloor.get(i);
@@ -2058,6 +2211,18 @@ export class Player implements IPlayer {
    * EasedAngle 的“进度”等价形式：
    * 把线性进度 p(0..1) 映射为按 ease/easeParts/easePartBehavior 缓动后的进度。
    */
+  private planetEaseAt(i: number): string {
+    return this.tilePlanetEase[i] ?? this.planetEaseDefault;
+  }
+
+  private planetEasePartsAt(i: number): number {
+    return this.tilePlanetEaseParts[i] ?? this.planetEasePartsDefault;
+  }
+
+  private planetEaseBehaviorAt(i: number): string {
+    return this.tilePlanetEaseBehavior[i] ?? this.planetEaseBehaviorDefault;
+  }
+
   private easedAngleProgress(p: number, easeName: string, parts: number, behavior: string): number {
     if (parts <= 0 || easeName === 'Linear' || p <= 0) return p;
     const ease = EasingFunctions[easeName] || EasingFunctions.Linear;
@@ -2087,19 +2252,28 @@ export class Player implements IPlayer {
    */
   private buildPauseTweens(): void {
     const n = this.levelData.tiles?.length ?? 0;
+    const actions = this.levelData.actions;
+    const pauseEvents: any[] = [];
+    if (actions && n >= 2) {
+      this.actionIndex.forEach('Pause', (a) => {
+        if (isEventActive(a)) pauseEvents.push(a);
+      });
+    }
+    if (pauseEvents.length === 0) {
+      // 无 Pause：不要为 67M 砖分配两个 268MB 数组 + 536MB correction。
+      this.tilePauseOffset = new Float32Array(0);
+      this.tilePauseTweenDuration = new Float32Array(0);
+      return;
+    }
     this.tilePauseOffset = new Float32Array(n);
     this.tilePauseTweenDuration = new Float32Array(n);
-    if (n < 2) return;
-    const actions = this.levelData.actions;
-    if (!actions) return;
 
     // 原版 Pause 的默认 angleCorrectionType 是 Backward(-1)（scrFloor 初始值），
     // 只有事件显式写了 angleCorrectionDir 才覆盖。旧实现默认 0，导致大多数
     // 没有该字段的 Pause 完全不校准，球会在暂停后偏一个角度。
-    const correction = new Array(n).fill(-1);
-    for (let i = 0; i < actions.length; i++) {
-      const a = actions[i];
-      if (a?.eventType !== 'Pause' || !isEventActive(a)) continue;
+    const correction = new Int8Array(n).fill(-1);
+    for (let i = 0; i < pauseEvents.length; i++) {
+      const a = pauseEvents[i];
       const f = Math.max(0, Math.floor(a.floor ?? 0));
       // 原版只在有下一砖且不是 midspin 的 floor 上应用 Pause。
       if (f >= n - 1 || tileDirection(this.levelData.tiles, f) === 999) continue;
@@ -2126,7 +2300,10 @@ export class Player implements IPlayer {
       // （对应原版 floor.angleLength，不含 extraBeats）。
       const baseAngle = totalAngle + B * eb * Math.PI;
       const aLen = Math.abs(baseAngle);
-      const de = (aLen < 0.002 || Math.abs(aLen - TWO_PI) < 0.002) ? 0 : (Math.PI - aLen) * B;
+      // 官方 HandlePause：num3 = (π - floor.angleLength) * num。
+      // 这里**不能**对 hairpin(angleLength=2π) 特判成 0：那样 snap 会少 π，
+      // Pause 的 cosmetic 角度校正丢失，发卡弯+暂停看起来会慢半拍~1拍。
+      const de = (Math.PI - aLen) * B;
       const targetExit = entry + baseAngle;              // 该砖出口方向（原版 num4）
       // 官方 num5 在 ADOJAS 的镜像角坐标系里，π 项与 de 的符号都要翻过来；
       // 之前沿用非镜像公式会多出整整 π（暂停后球直接偏半圈）。
@@ -2722,7 +2899,7 @@ export class Player implements IPlayer {
    */
   private hitsoundAt(i: number): { type: HitsoundType; volume: number } | null {
     const id = this.hsTypeId[i];
-    if (id === HS_NO_TYPE) return null;
+    if (id === undefined || id === HS_NO_TYPE) return null;
     this.hsScratch.type = this.hsTypeTable[id];
     this.hsScratch.volume = this.hsVolume[i];
     return this.hsScratch;
@@ -2858,6 +3035,10 @@ export class Player implements IPlayer {
       console.log('[Player] No tileStartTimes, skipping hitsound synthesis');
       return;
     }
+    if (this.tileStartTimes.length > HITSOUND_SYNTH_TILE_LIMIT) {
+      console.warn(`[Player] skipping hitsound pre-synthesis for ${this.tileStartTimes.length} tiles (limit ${HITSOUND_SYNTH_TILE_LIMIT})`);
+      return;
+    }
     this.buildTileHitsounds();
 
     const lastTileTime = this.tileStartTimes[this.tileStartTimes.length - 1] || 0;
@@ -2948,6 +3129,12 @@ export class Player implements IPlayer {
     }
 
     if (!this.tileStartTimes || this.tileStartTimes.length === 0) {
+      if (onProgress) onProgress(100);
+      return;
+    }
+    if (this.tileStartTimes.length > HITSOUND_SYNTH_TILE_LIMIT) {
+      // 几千万砖逐个合成打拍音既耗时又需要巨量时间戳数组；超大谱面直接跳过。
+      console.warn(`[Player] skipping hitsound pre-synthesis for ${this.tileStartTimes.length} tiles (limit ${HITSOUND_SYNTH_TILE_LIMIT})`);
       if (onProgress) onProgress(100);
       return;
     }
@@ -3068,6 +3255,18 @@ export class Player implements IPlayer {
     const n0 = tiles ? tiles.length : 0;
     if (n0 === 0) return;
 
+    // 超大谱面：tilePositions 还没算（跳过 basicPositions），而这里只需要
+    // 方向/长度元数据；位置稍后由 PositionTrackManager 全量写入。
+    // 哨兵砖长度固定 1（真值只用于相机/动画基准，PositionTrack 会覆盖位置）。
+    if (this.isHugeLevel && isCompactTiles(tiles)) {
+      // 不用 getResolvedTileDirection：它会为 67M 砖建 268MB 方向缓存并再扫一遍。
+      // 哨兵砖方向只影响它自己的形状，位置/角度都会被后续 PositionTrack 全量覆盖。
+      const raw = n0 > 1 ? tileDirection(tiles, n0 - 2) : tileDirection(tiles, n0 - 1);
+      const direction = raw === 999 ? 180 : raw;
+      tiles.appendTile(direction, 180, direction, tileTwirl(tiles, n0 - 1));
+      return;
+    }
+
     // Determine length from last segment if possible
     let length = 1.0;
     if (n0 > 1) {
@@ -3134,16 +3333,19 @@ export class Player implements IPlayer {
     if (!tiles || tiles.length === 0) return;
 
     const n = tiles.length;
-    this.cumulativeRotations = new Float64Array(n);
+    // cumulativeRotations 只写不读（全仓无读取点），直接不再分配。
     this.tileStartTimes = new Float64Array(n);
-    this.tileDurations = new Float64Array(n - 1);
+    // 单砖时长用 f32 足够（相对精度 1e-7，最小的高速砖也在 µs 级），省 268MB。
+    this.tileDurations = new Float32Array(n - 1);
     this.tileExtraRotations = new Float32Array(n);
     this.tileIsCW = new Uint8Array(n);
     this.tileBPM = new Float32Array(n);
     this.tileStartAngle = new Float32Array(n - 1);
     this.tileTotalAngle = new Float32Array(n - 1);
-    this.tileStartDist = new Float32Array(n - 1);
-    this.tileEndDist = new Float32Array(n - 1);
+    // tileStartDist/tileEndDist 仅被 void 掉（实际几何用 tilePositions 计算），
+    // 不再为 67M 砖分配两份 268MB 数组。
+    this.tileStartDist = new Float32Array(0);
+    this.tileEndDist = new Float32Array(0);
     this.tileStickToFloors = new Uint8Array(n);
     this.tileAuto = new Uint8Array(n);
     this.tileNumPlanets = new Uint8Array(n);
@@ -3151,6 +3353,7 @@ export class Player implements IPlayer {
     this.tilePlanetListRef = new Int16Array(n);
     this.tilePivotPos = new Int8Array(n);
     this.planetListTable = [];
+    const hasMultiPlanet = this.actionIndex.hasActive('MultiPlanet');
     const planetListRefMap = new Map<string, number>();
     const planetListRefOf = (ids: number[]): number => {
       const key = ids.join(',');
@@ -3162,20 +3365,31 @@ export class Player implements IPlayer {
       }
       return ref;
     };
+
+    if (!hasMultiPlanet) {
+      // 默认 2 星、红/蓝交替枢轴：一次性 fill，循环里不再逐砖 join 字符串。
+      this.tileNumPlanets.fill(2);
+      this.tilePlanetListRef.fill(0);
+      this.tilePivotPlanetId.fill(0);
+      this.tilePivotPos.fill(0);
+      for (let i = 0; i < n; i++) {
+        const p = i & 1;
+        this.tilePivotPlanetId[i] = p;
+        this.tilePivotPos[i] = p;
+      }
+      this.planetListTable = [[0, 1]];
+    }
     
     // Initialize tileStickToFloors from PositionTrackManager
-    if (this.positionTrackManager) {
+    const defaultStick = this.levelData.settings?.stickToFloors !== false;
+    if (this.positionTrackManager?.hasStickOverrides()) {
       for (let i = 0; i < n; i++) {
         this.tileStickToFloors[i] = this.positionTrackManager.getStickToFloors(i) ? 1 : 0;
       }
     } else {
-      // Default to true if no PositionTrackManager
-      for (let i = 0; i < n; i++) {
-        this.tileStickToFloors[i] = this.levelData.settings?.stickToFloors !== false ? 1 : 0;
-      }
+      this.tileStickToFloors.fill(defaultStick ? 1 : 0);
     }
     
-    this.cumulativeRotations[0] = 0;
     this.tileStartTimes[0] = 0;
     
     let totalRotation = 0;
@@ -3232,13 +3446,42 @@ export class Player implements IPlayer {
         prevPivotPos = Math.max(0, planetIds.indexOf(refId));
     };
 
+    // ── 热循环去抖动：紧凑 store 直接读 typed array，事件按 floor 游标推进 ──
+    const compactTiles = isCompactTiles(tiles);
+    const compactStore = compactTiles ? tiles as any : null;
+    const dirArr: ArrayLike<number> | null = compactStore?.direction ?? null;
+    const angleArr: ArrayLike<number> | null = compactStore?.angle ?? null;
+    const posX = this.tilePositions.x;
+    const posY = this.tilePositions.y;
+    const twirlBitmap = this.twirlAt;
+    const eventFloors: number[] = Array.from(this.tileEvents.keys()).sort((a, b) => a - b);
+    let eventCursor = 0;
+    const hasHolds = this.tileHoldLength.length > 0;
+    // 无 ScaleRadius/Hold 时，砖间相对方向就是上一砖的出口方向；只有 PositionTrack
+    // 造成不连续的那一砖才需要 atan2。67M 砖下可省 6700 万次 atan2。
+    const useLiveAngles = this.tileRadiusScale.length > 0 || this.tileHoldDistance.length > 0;
+    const positionBreakFloors = new Set<number>();
+    if (!useLiveAngles) {
+      this.actionIndex.forEach('PositionTrack', (a) => {
+        const f = Math.floor(a.floor ?? 0);
+        positionBreakFloors.add(f);
+        positionBreakFloors.add(f + 1);
+      });
+    }
+    let prevExitAngle = 0;
+
     // We iterate through tiles to calculate the rotation/time to reach the NEXT tile.
     for (let i = 0; i < n - 1; i++) {
         // Twirl 位图：先在当前砖翻转方向（等价于原事件序里的 Twirl；bit1 = 净翻转奇数次）
-        if (this.twirlAt[i] & 2) isCW = !isCW;
+        if (twirlBitmap[i] & 2) isCW = !isCW;
         // Process events for current tile
         let extraRotation = 0;
-        const events = this.tileEvents.get(i);
+        let events: any[] | undefined;
+        if (eventCursor < eventFloors.length && eventFloors[eventCursor] === i) {
+            events = this.tileEvents.get(i);
+            eventCursor++;
+        }
+        const dirRaw = dirArr ? dirArr[i] : tileDirection(tiles, i);
         if (events) {
             for (let j = 0; j < events.length; j++) {
                 const event = events[j];
@@ -3255,7 +3498,7 @@ export class Player implements IPlayer {
                 } else if (event.eventType === 'Pause') {
                     // 原版只在有下一砖且非 midspin 的 floor 上应用 Pause 的
                     // extraBeats；midspin 的 Pause 不应延长/加转。
-                    if (tileDirection(tiles, i) !== 999) {
+                    if (dirRaw !== 999) {
                         extraRotation += (event.duration || 0) / 2.0;
                     }
                 } else if (event.eventType === 'AutoPlayTiles') {
@@ -3276,50 +3519,49 @@ export class Player implements IPlayer {
         }
 
         // MultiPlanet：记录本砖的 N 与枢轴，再推进枢轴
-        this.tileNumPlanets[i] = numPlanets;
-        this.tilePivotPlanetId[i] = planetIds[chosenPos] ?? 0;
-        this.tilePlanetListRef[i] = planetListRefOf(planetIds);
-        this.tilePivotPos[i] = chosenPos;
-        prevPivotPos = chosenPos;   // 下一砖事件增删星的参照（枢轴过砖后才切换）
-        if (numPlanets > 2 && tileDirection(tiles, i) === 999) {
-            chosenPos = (chosenPos - 1 + numPlanets) % numPlanets;   // midspin：prev
-        } else {
-            chosenPos = (chosenPos + 1) % numPlanets;                 // 常规：next
+        if (hasMultiPlanet) {
+            this.tileNumPlanets[i] = numPlanets;
+            this.tilePivotPlanetId[i] = planetIds[chosenPos] ?? 0;
+            this.tilePlanetListRef[i] = planetListRefOf(planetIds);
+            this.tilePivotPos[i] = chosenPos;
+            prevPivotPos = chosenPos;   // 下一砖事件增删星的参照（枢轴过砖后才切换）
+            if (numPlanets > 2 && dirRaw === 999) {
+                chosenPos = (chosenPos - 1 + numPlanets) % numPlanets;   // midspin：prev
+            } else {
+                chosenPos = (chosenPos + 1) % numPlanets;                 // 常规：next
+            }
         }
         
         this.tileIsCW[i] = isCW ? 1 : 0;
         this.tileBPM[i] = currentBPM;
         
-        const pivotX = this.tilePositions.getX(i);
-        const pivotY = this.tilePositions.getY(i);
-        const nextX = this.tilePositions.getX(i + 1);
-        const nextY = this.tilePositions.getY(i + 1);
+        const pivotX = posX[i];
+        const pivotY = posY[i];
 
         let startAngle = 0;
         if (i === 0) {
             startAngle = ((this.levelData.settings.rotation || 0) + 180) * Math.PI / 180;
+        } else if (useLiveAngles || positionBreakFloors.has(i)) {
+            startAngle = Math.atan2(posY[i - 1] - pivotY, posX[i - 1] - pivotX);
         } else {
-            const prevX = this.tilePositions.getX(i - 1);
-            const prevY = this.tilePositions.getY(i - 1);
-            startAngle = Math.atan2(prevY - pivotY, prevX - pivotX);
+            startAngle = prevExitAngle;
         }
 
         // tile0：floor0.angleLength = (countdownTicks-1)×π + GetAngleMoved(270°, exitangle, cw)
         // exitangle = (90 - angle)°，GetAngleMoved = (180 + angle) mod 360（mpe: angle=180 → 0°）。
         // 倒计时自转 (countdownTicks-1)×180° 并入：progress<0 球反向转，[0,1] 走完自转+弧到 tile1。
         // midspin（direction===999）：angleLength = 0（即时砖块，无弧）。
-        const isMidspinTile = tileDirection(tiles, i) === 999;
+        const isMidspinTile = dirRaw === 999;
+        const angleDeg = angleArr ? angleArr[i] : tileAngleOr(tiles, i, 180);
         let totalAngle: number;
         if (i === 0) {
             const cdTicks = this.levelData.settings.countdownTicks || 4;
-            const angleDeg = tileAngleOr(tiles, i, 180);
             const movedDeg = ((180 + angleDeg) % 360 + 360) % 360;
             totalAngle = ((cdTicks - 1) * 180 + movedDeg) * Math.PI / 180;
         } else if (isMidspinTile) {
             totalAngle = 0;
         } else {
-            const relativeAngle = tileAngleOr(tiles, i, 180);
-            totalAngle = (relativeAngle * Math.PI) / 180;
+            totalAngle = (angleDeg * Math.PI) / 180;
         }
         if (isCW) totalAngle = -totalAngle;
 
@@ -3343,7 +3585,7 @@ export class Player implements IPlayer {
         // 砖角 < inverse(N) 时扫角回绕成大圈（如 N=3、50° → 350°），= inverse(N) 时整圈。
         // Hold：holdLength>0 → 扫角 += holdLength×2π（官方 CalculateSingleFloorAngleLength 757）。
         // 时长 = 扫角/π 拍，因此自动获得 +2×holdLength 拍（与官方 CalculateFloorEntryTimes 一致）。
-        const holdLen = i > 0 ? (this.tileHoldLength[i] ?? -1) : -1;
+        const holdLen = hasHolds && i > 0 ? (this.tileHoldLength[i] ?? -1) : -1;
         if (holdLen >= 0 && i > 0) {
           // 官方 scnGame 608-620：holdDistance = (duration×2+1) × distanceMultiplier/100；
           // 近零/整圈砖（瞬时/turnaround）→ 0。applyRadiusScaleOffsets 用它偏移下一砖位置。
@@ -3364,22 +3606,8 @@ export class Player implements IPlayer {
         
         this.tileStartAngle[i] = startAngle;
         this.tileTotalAngle[i] = totalAngle;
+        prevExitAngle = startAngle + totalAngle;
         
-        let startDist = 1.0;
-        if (i > 0) {
-            const prevX = this.tilePositions.getX(i - 1);
-            const prevY = this.tilePositions.getY(i - 1);
-            const pdx = prevX - pivotX;
-            const pdy = prevY - pivotY;
-            startDist = Math.sqrt(pdx*pdx + pdy*pdy);
-        }
-        this.tileStartDist[i] = startDist;
-        
-        const edx = nextX - pivotX;
-        const edy = nextY - pivotY;
-        this.tileEndDist[i] = Math.sqrt(edx*edx + edy*edy);
-
-        this.cumulativeRotations[i+1] = totalRotation;
         this.tileDurations[i] = duration;
         this.tileExtraRotations[i] = extraRotation;
         this.tileStartTimes[i+1] = totalTime;
@@ -3415,10 +3643,12 @@ export class Player implements IPlayer {
         this.tileIsCW[lastIndex] = isCW ? 1 : 0;
         this.tileBPM[lastIndex] = currentBPM;
         this.tileExtraRotations[lastIndex] = extraRotation;
-        this.tileNumPlanets[lastIndex] = numPlanets;
-        this.tilePivotPlanetId[lastIndex] = planetIds[chosenPos] ?? 0;
-        this.tilePlanetListRef[lastIndex] = planetListRefOf(planetIds);
-        this.tilePivotPos[lastIndex] = chosenPos;
+        if (hasMultiPlanet) {
+            this.tileNumPlanets[lastIndex] = numPlanets;
+            this.tilePivotPlanetId[lastIndex] = planetIds[chosenPos] ?? 0;
+            this.tilePlanetListRef[lastIndex] = planetListRefOf(planetIds);
+            this.tilePivotPos[lastIndex] = chosenPos;
+        }
     }
     
     this.totalLevelRotation = totalRotation;
@@ -4940,11 +5170,13 @@ export class Player implements IPlayer {
     // 只遍历当前可见的砖，再测试是否在动画集合里（集合可能包含整谱 10 万+ 砖，
     // 例如全局 Glow/Rainbow；反转为遍历可见集合后每帧量级 = 屏幕砖数）。
     // 不可见的砖重新进入视野时会在 getOrCreateTileMesh 里按当前时间取色，不会漏。
-    if (this._tilesWithAnimatedColor && this._tilesWithAnimatedColor.size > 0) {
+    const skipAnimatedColor = this.isHugeLevel && ((this._animatedColorFrame++ & 1) !== 0);
+    if (!skipAnimatedColor &&
+        (this._allTilesAnimatedColor || (this._tilesWithAnimatedColor && this._tilesWithAnimatedColor.size > 0))) {
         for (const id of this.visibleTiles) {
             const index = parseInt(id, 10);
             if (!this.tileVisible[index]) continue;
-            if (!this._tilesWithAnimatedColor.has(index)) continue;
+            if (!this._allTilesAnimatedColor && !this._tilesWithAnimatedColor?.has(index)) continue;
             const config = this.tileColorManager.getTileRecolorConfig(index);
             if (!config) continue;
 
@@ -4959,7 +5191,7 @@ export class Player implements IPlayer {
 
             // 渐变结束且配色类型已不是时间驱动 → 从每帧集合移除（恢复优化）
             if (!['Glow', 'Blink', 'Rainbow', 'Volume'].includes(config.trackColorType)) {
-                this._tilesWithAnimatedColor.delete(index);
+                if (!this._allTilesAnimatedColor) this._tilesWithAnimatedColor?.delete(index);
                 continue;
             }
 
@@ -6367,6 +6599,11 @@ export class Player implements IPlayer {
     this.tileColorManager.setTileColor(index, color, bgcolor);
     const id = index.toString();
     const mesh = this.tiles.get(id);
+    if (!mesh) {
+      // 纯实例快路径的砖没有 Mesh：直接改 InstancedMesh 的实例颜色。
+      this.instancedMeshManager?.updateTileColor(index, color, bgcolor);
+      return;
+    }
     if (mesh) {
       mesh.userData.trackColorOpacity = colorOpacity;
       const moveTrackOpacity = mesh.userData.opacity !== undefined ? mesh.userData.opacity : 1;
@@ -6838,14 +7075,14 @@ export class Player implements IPlayer {
         endDist = this.tileEndDist[tileIndex];
       }
 
-      const planetEase = this.tilePlanetEase[tileIndex];
+      const planetEase = this.planetEaseAt(tileIndex);
       const easedProgress = (progress >= 0 && planetEase && planetEase !== 'Linear')
-        ? this.easedAngleProgress(progress, planetEase, this.tilePlanetEaseParts[tileIndex], this.tilePlanetEaseBehavior[tileIndex])
+        ? this.easedAngleProgress(progress, planetEase, this.planetEasePartsAt(tileIndex), this.planetEaseBehaviorAt(tileIndex))
         : progress;
 
       let pauseOffset = 0;
       const pOff = this.tilePauseOffset[tileIndex];
-      if (pOff !== 0) {
+      if (pOff) {
         const pd = this.tilePauseTweenDuration[tileIndex];
         const k = pd > 0 ? Math.min(1, Math.max(0, (timeInLevel - st) / pd)) : 1;
         pauseOffset = pOff * EasingFunctions.OutSine(k);
@@ -7118,7 +7355,8 @@ export class Player implements IPlayer {
     const zoom = this.camera.zoom || 1.0;
     
     const distSq = this.cameraPosition.distanceToSquared(this.lastVisibleCheckPos);
-    if (distSq < 0.01 && Math.abs(zoom - this.lastVisibleCheckZoom) < 0.01 && this._movedTiles.size === 0) {
+    if (distSq < 0.01 && Math.abs(zoom - this.lastVisibleCheckZoom) < 0.01 &&
+        this._movedTiles.size === 0 && !this._visibleRefreshPending) {
         return;
     }
     
@@ -7131,6 +7369,15 @@ export class Player implements IPlayer {
         this.tileVisible = new Uint8Array(totalTiles);
     }
 
+    // 超大谱面：实例矩阵 float32 在千万级坐标会量化成 1 单位，直线砖直接裂开。
+    // 以 10 万单位为步进把 InstancedMesh 本体当浮动原点，实例只存相对坐标。
+    if (this.isHugeLevel && this.instancedMeshManager) {
+        const step = 100_000;
+        const ox = Math.round(this.cameraPosition.x / step) * step;
+        const oy = Math.round(this.cameraPosition.y / step) * step;
+        this.instancedMeshManager.setRenderOrigin(ox, oy);
+    }
+
     const left = this.cameraPosition.x + this.camera.left / zoom;
     const right = this.cameraPosition.x + this.camera.right / zoom;
     const bottom = this.cameraPosition.y + this.camera.bottom / zoom;
@@ -7140,13 +7387,21 @@ export class Player implements IPlayer {
     const newVisibleSet = new Set<number>();
     const curIdx = this.currentTileIndex;
 
-    if (this.isPlaying) {
-      // 播放路径：只扫描"沿路径索引窗口"，用坐标数组直接判可见 —— 不依赖空间网格
-      // （为 677 万砖建网格 Map + 索引数组约 200MB，且加载时多一遍全谱循环）。
+    if (this.isPlaying || totalTiles > SPATIAL_INDEX_TILE_LIMIT) {
+      // 播放路径 / 超大谱面：只扫描"沿路径索引窗口"，用坐标数组直接判可见 ——
+      // 不依赖空间网格（67M 砖为网格 Map + 索引数组会吃掉几百 MB 并多一遍全谱循环）。
       // 自我重叠的谱面里，窗口外同屏幕位置的砖是旧圈数/重复的，跳过；
-      // 窗口内有界（2×4096），每帧成本固定。
-      const from = Math.max(0, curIdx - Player.VISIBLE_INDEX_WINDOW);
-      const to = Math.min(totalTiles - 1, curIdx + Player.VISIBLE_INDEX_WINDOW);
+      // 窗口内有界；超大谱面按当前视野世界尺寸放宽（直线段可能同时容纳
+      // 上万块砖），但仍有 32k 的硬上限避免重叠路径爆炸。
+      let windowSize = Player.VISIBLE_INDEX_WINDOW;
+      if (totalTiles > SPATIAL_INDEX_TILE_LIMIT) {
+        const worldW = Math.abs((this.camera.right - this.camera.left) / zoom);
+        const worldH = Math.abs((this.camera.top - this.camera.bottom) / zoom);
+        const needed = Math.ceil(Math.max(worldW, worldH) * 1.5);
+        windowSize = Math.max(windowSize, Math.min(Player.HUGE_VISIBLE_INDEX_WINDOW, needed));
+      }
+      const from = Math.max(0, curIdx - windowSize);
+      const to = Math.min(totalTiles - 1, curIdx + windowSize);
       const l = left - margin, r = right + margin, b = bottom - margin, t = top + margin;
       for (let i = from; i <= to; i++) {
         const x = this.tilePositions.getX(i);
@@ -7193,7 +7448,8 @@ export class Player implements IPlayer {
     // (Size alone is not enough — a pan can swap tiles 1:1, so compare ids.)
     const sortedVisible = Array.from(newVisibleSet).sort((a, b) => a - b);
     if (this.visibleTiles.size === newVisibleSet.size &&
-        this._lastSortedVisible.length === sortedVisible.length) {
+        this._lastSortedVisible.length === sortedVisible.length &&
+        !this._visibleRefreshPending) {
       let same = true;
       for (let i = 0; i < sortedVisible.length; i++) {
         if (sortedVisible[i] !== this._lastSortedVisible[i]) { same = false; break; }
@@ -7210,7 +7466,12 @@ export class Player implements IPlayer {
                 this.scene.remove(mesh);
             }
             if (this.instancedMeshManager) {
-                this.instancedMeshManager.setTileVisibility(idx, false);
+                // 纯实例砖没有 Mesh：直接回收槽位/实例数据，防止高速段实例表无限增长。
+                if (this.fastTileIndices.delete(idx)) {
+                    this.instancedMeshManager.removeTile(idx);
+                } else {
+                    this.instancedMeshManager.setTileVisibility(idx, false);
+                }
             }
             this.tileVisible[idx] = 0;
             this.dirtyTiles.add(idx);
@@ -7219,12 +7480,37 @@ export class Player implements IPlayer {
     }
 
     // Add newly visible tiles — use tileVisible array to avoid string allocation.
-    // 每帧最多建 MAX_NEW_TILES_PER_FRAME 块（路径自我重叠时空间查询可能命中大量砖；
-    // 超出预算的顺延到下一帧，高速段本来也看不清）。
+    // 实例化模式下建一块砖很便宜，硬上限放宽；同时限制每帧时间预算，
+    // 防止极端视角一次性建几万块导致长帧。未建完的砖记 pending，
+    // **相机静止时下一帧也会继续补**（之前相机不动就直接 return，永远停在 256 块）。
+    const hardCap = this.instancedMeshManager
+      ? Player.MAX_NEW_TILES_PER_FRAME_INSTANCED
+      : Player.MAX_NEW_TILES_PER_FRAME;
+    const budgetMs = this.instancedMeshManager ? 8 : 4;
+    const budgetStart = performance.now();
     let createdThisFrame = 0;
+    let pending = false;
+    const fastRadius = 64;
     for (const idx of newVisibleSet) {
       if (this.tileVisible[idx]) continue;
-      if (createdThisFrame >= Player.MAX_NEW_TILES_PER_FRAME) break;
+      if (createdThisFrame >= hardCap) { pending = true; break; }
+      if (createdThisFrame >= 64 && performance.now() - budgetStart >= budgetMs) {
+        pending = true;
+        break;
+      }
+
+      // 远离播放头且没有事件/图标的砖：只写实例，不建 Mesh。
+      const near = Math.abs(idx - curIdx) <= fastRadius;
+      const hasVisualEvent = this.tileEvents.has(idx) || this.tileIconOrder.has(idx) ||
+        (this.twirlAt[idx] & 1) !== 0;
+      if (!near && !hasVisualEvent && this.createFastTileInstance(idx)) {
+        this.tileVisible[idx] = 1;
+        this.fastTileIndices.add(idx);
+        this.visibleTiles.add(idx.toString());
+        createdThisFrame++;
+        continue;
+      }
+
       const tileMesh = this.getOrCreateTileMesh(idx);
       if (tileMesh) {
         if (!this.instancedMeshManager) {
@@ -7241,6 +7527,7 @@ export class Player implements IPlayer {
         createdThisFrame++;
       }
     }
+    this._visibleRefreshPending = pending;
 
     // Real-time per-id layering for VISIBLE tiles only (Floor sorting:
     // tile[x].layer > tile[x+1].layer → lower id renders on top). Rank-by-id is
@@ -7255,13 +7542,18 @@ export class Player implements IPlayer {
       // depth buffer; shrink adaptively for extremely dense screens.
       const step = Math.min(2e-4, 0.098 / n);
       const tileCount = this.levelData.tiles.length;
-      if (!this._tileLayerZ || this._tileLayerZ.length < tileCount) {
+      // 67M 砖的逐砖 layerZ 数组是 268MB 常量面板；只对中小谱面保留，
+      // 超大谱面的 syncFloorDepth 装饰退化为默认深度（本类谱面通常也没有装饰）。
+      const keepLayerZ = tileCount <= SPATIAL_INDEX_TILE_LIMIT;
+      if (keepLayerZ && (!this._tileLayerZ || this._tileLayerZ.length < tileCount)) {
         this._tileLayerZ = new Float32Array(tileCount);
       }
       for (let r = 0; r < n; r++) {
         const layerZ = 0.09 - r * step;
         this.instancedMeshManager.setTileLayer(sortedVisible[r], layerZ);
-        if (sortedVisible[r] < this._tileLayerZ.length) this._tileLayerZ[sortedVisible[r]] = layerZ;
+        if (keepLayerZ && this._tileLayerZ && sortedVisible[r] < this._tileLayerZ.length) {
+          this._tileLayerZ[sortedVisible[r]] = layerZ;
+        }
       }
     }
 
@@ -7305,6 +7597,69 @@ export class Player implements IPlayer {
             removed++;
         }
     }
+  }
+
+  /**
+   * 超大谱面的"纯实例"快速路径：不建 Mesh、不做图标/材质对象，只写一条
+   * InstancedMesh 实例。屏幕上几千块直线砖时，getOrCreateTileMesh 的
+   * Mesh/Vector3/Color/图标构造就是 60fps 的主要障碍。
+   */
+  private createFastTileInstance(index: number): boolean {
+    if (!this.isHugeLevel || !this.instancedMeshManager) return false;
+    const tiles = this.levelData.tiles;
+    const dir = tileDirection(tiles, index);
+    const prevDir = index > 0 ? tileDirection(tiles, index - 1) : 0;
+    // 999/midspin 的形状键需要 resolve 后的方向，走完整路径。
+    if (dir === 999 || prevDir === 999) return false;
+
+    const useHugeDefaults = this.tileColorManager.isHugeMode();
+    const cfg = useHugeDefaults
+      ? this._fastDefaultConfig
+      : this.tileColorManager.getTileRecolorConfig(index);
+    const colors = useHugeDefaults
+      ? this._fastDefaultColor
+      : this.tileColorManager.getTileColor(index);
+    if (!cfg || !colors) return false;
+
+    const pred = index > 0 ? (prevDir || 0) - 180 : -180;
+    const shapeKey = `${pred}_${dir}_false_${cfg.trackStyle}`;
+
+    let x = this.tilePositions.getX(index);
+    let y = this.tilePositions.getY(index);
+    let rot = 0;
+    let sx = 1, sy = 1;
+    if (this._fastUsesPositionTransform && this.positionTrackManager?.hasPositionTrackEvents()) {
+      const tr = this.positionTrackManager.getTileTransform(index);
+      if (tr) {
+        x = tr.position.x; y = tr.position.y;
+        rot = tr.rotation * Math.PI / 180;
+        sx = tr.scale.x; sy = tr.scale.y;
+      }
+    }
+
+    this._fastPos.set(x, y, 0);
+    this._fastRot.set(0, 0, rot);
+    this._fastScale.set(sx, sy, 1);
+    const texSeed = cfg.trackStyle === 'Standard' && !this.disableTrackTexture
+      ? (((index * 2654435761) >>> 0) % 10) + 1
+      : 0;
+    this.instancedMeshManager.updateTile(
+      index,
+      shapeKey,
+      this._fastPos,
+      this._fastRot,
+      this._fastScale,
+      colors.color,
+      colors.secondaryColor,
+      cfg.trackOpacity ?? 1,
+      true,
+      texSeed,
+      0,
+      0,
+      1,
+      0,
+    );
+    return true;
   }
 
   private getOrCreateTileMesh(index: number): Mesh | null {
@@ -7768,14 +8123,14 @@ export class Player implements IPlayer {
         // 倒计时期间（timeInLevel < tileStartTimes[0] 为负）progress 为负，
         // 球反向绕 tile0 旋转——这正是倒计时动画（c34c790 及更早版本的行为，无问题）。
         // SetPlanetRotation：非 Linear 时把线性进度换成缓动进度（EasedAngle）。
-        const planetEase = this.tilePlanetEase[tileIndex];
+        const planetEase = this.planetEaseAt(tileIndex);
         const easedProgress = (progress >= 0 && planetEase && planetEase !== 'Linear')
-            ? this.easedAngleProgress(progress, planetEase, this.tilePlanetEaseParts[tileIndex], this.tilePlanetEaseBehavior[tileIndex])
+            ? this.easedAngleProgress(progress, planetEase, this.planetEasePartsAt(tileIndex), this.planetEaseBehaviorAt(tileIndex))
             : progress;
         // Pause 角度校准：从砖块起始按 OutSine 缓入到校准偏移（隐性星球缓速）
         let pauseOffset = 0;
         const pOff = this.tilePauseOffset[tileIndex];
-        if (pOff !== 0) {
+        if (pOff) {
             const pd = this.tilePauseTweenDuration[tileIndex];
             const elapsed = timeInLevel - startTime;
             const k = pd > 0 ? Math.min(1, Math.max(0, elapsed / pd)) : 1;
@@ -8287,6 +8642,7 @@ export class Player implements IPlayer {
     });
     this.tiles.clear();
     this.visibleTiles.clear();
+    this.fastTileIndices.clear();
     
     // Dispose geometry cache
     this.geometryCache.forEach(geometry => {

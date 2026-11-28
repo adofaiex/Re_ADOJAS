@@ -116,6 +116,14 @@ export class InstancedMeshManager {
     private emptyShapes: ShapeInstancedMesh[] = [];
     private static readonly MAX_TRACKED_SHAPES = 256;
     private tileInstances: Map<number, TileInstance>;
+    /**
+     * Floating origin：67M 砖的直线谱面坐标可达数千万，实例矩阵是 float32，
+     * 绝对坐标在 1e7 处 ULP 已经是 1 个单位 → 相邻砖会被量化成同一位置/裂缝。
+     * 把 InstancedMesh 本体放在一个大坐标 origin 上，实例矩阵只存相对坐标；
+     * modelView 在 CPU 用 double 做差，GPU 收到的平移很小。
+     */
+    private renderOriginX = 0;
+    private renderOriginY = 0;
     private onGeometryNeeded: (shapeKey: string) => BufferGeometry | null;
     private maxCacheSize: number = 100;
     private useInstancedMesh: boolean = true;
@@ -243,6 +251,35 @@ export class InstancedMeshManager {
     }
 
     /**
+     * 设置浮点原点。实例矩阵只写 `worldPos - origin`；InstancedMesh 本体
+     * 放在 origin 上。origin 改变时重写当前所有实例（数量=可见砖，几千）。
+     */
+    public setRenderOrigin(x: number, y: number): void {
+        if (x === this.renderOriginX && y === this.renderOriginY) return;
+        this.renderOriginX = x;
+        this.renderOriginY = y;
+        for (const shapeData of this.instancedMeshes.values()) {
+            shapeData.instancedMesh.position.set(x, y, 0);
+            shapeData.glowMesh.position.set(x, y, 0);
+            const dummy = shapeData.dummy;
+            for (const [tileIndex, instanceIndex] of shapeData.instances) {
+                const inst = this.tileInstances.get(tileIndex);
+                if (!inst) continue;
+                dummy.position.set(inst.position.x - x, inst.position.y - y, inst.position.z + inst.layerZ);
+                dummy.rotation.copy(inst.rotation);
+                if (inst.visible) dummy.scale.copy(inst.scale);
+                else dummy.scale.set(0, 0, 0);
+                dummy.updateMatrix();
+                this.setInstanceMatrix(shapeData, instanceIndex, dummy.matrix);
+            }
+        }
+    }
+
+    public getRenderOrigin(): { x: number; y: number } {
+        return { x: this.renderOriginX, y: this.renderOriginY };
+    }
+
+    /**
      * Initialize an instanced mesh for a specific shape
      */
     private createInstancedMesh(shapeKey: string, maxInstances: number): ShapeInstancedMesh | undefined {
@@ -298,6 +335,7 @@ export class InstancedMeshManager {
             .multiply(new Matrix4().makeScale(glowSize, glowSize, 1));
 
         const instancedMesh = new InstancedMesh(geometry, material, maxInstances);
+        instancedMesh.position.set(this.renderOriginX, this.renderOriginY, 0);
         instancedMesh.instanceMatrix.setUsage(DynamicDrawUsage);
         instancedMesh.renderOrder = 0; // Standard tile level
         instancedMesh.frustumCulled = false; // Prevent tiles from disappearing when camera moves
@@ -386,6 +424,7 @@ export class InstancedMeshManager {
         });
 
         const mesh = new InstancedMesh(geo, material, capacity);
+        mesh.position.set(this.renderOriginX, this.renderOriginY, 0);
         mesh.instanceMatrix.setUsage(DynamicDrawUsage);
         mesh.frustumCulled = false;
         mesh.renderOrder = 1; // 在所有砖（renderOrder<=0）之后
@@ -450,24 +489,37 @@ export class InstancedMeshManager {
             }
         }
 
-        // Store instance data (preserve an existing depth layer across updates)
-        const instance: TileInstance = {
-            index: tileIndex,
-            shapeKey,
-            position: position.clone(),
-            rotation: rotation.clone() as Euler,
-            scale: scale.clone(),
-            color: new Color(color),
-            bgColor: new Color(bgColor),
-            opacity,
-            texSeed,
-            visible,
-            glow: this.tileInstances.get(tileIndex)?.glow ?? glow,
-            layerZ: this.tileInstances.get(tileIndex)?.layerZ ?? 0
-        };
-        if (glow > 0) instance.glow = glow;
-
-        this.tileInstances.set(tileIndex, instance);
+        // Store instance data (preserve an existing depth layer across updates).
+        // 高速段每帧新增数百砖：复用已有实例对象/颜色，避免每砖 5 个 clone/new Color。
+        let instance = existingInstance;
+        if (instance) {
+            instance.shapeKey = shapeKey;
+            instance.position.copy(position);
+            instance.rotation.copy(rotation);
+            instance.scale.copy(scale);
+            instance.color.set(color);
+            instance.bgColor.set(bgColor);
+            instance.opacity = opacity;
+            instance.texSeed = texSeed;
+            instance.visible = visible;
+            if (glow > 0) instance.glow = glow;
+        } else {
+            instance = {
+                index: tileIndex,
+                shapeKey,
+                position: position.clone(),
+                rotation: rotation.clone() as Euler,
+                scale: scale.clone(),
+                color: new Color(color),
+                bgColor: new Color(bgColor),
+                opacity,
+                texSeed,
+                visible,
+                glow,
+                layerZ: 0,
+            };
+            this.tileInstances.set(tileIndex, instance);
+        }
 
         // Get or create instanced mesh for this shape
         let shapeData = this.instancedMeshes.get(shapeKey);
@@ -515,7 +567,7 @@ export class InstancedMeshManager {
         // Update instance transform and color
         const { instancedMesh, dummy } = shapeData;
 
-        dummy.position.set(position.x, position.y, position.z + instance.layerZ);
+        dummy.position.set(position.x - this.renderOriginX, position.y - this.renderOriginY, position.z + instance.layerZ);
         dummy.rotation.copy(rotation);
         
         if (visible) {
@@ -599,7 +651,7 @@ export class InstancedMeshManager {
                 const { instancedMesh, dummy } = shapeData;
 
                 if (posChanged || rotChanged || scaleChanged) {
-                    dummy.position.set(position.x, position.y, position.z + instance.layerZ);
+                    dummy.position.set(position.x - this.renderOriginX, position.y - this.renderOriginY, position.z + instance.layerZ);
                     dummy.rotation.copy(rotation);
                     if (instance.visible) {
                         dummy.scale.copy(scale);
@@ -757,6 +809,7 @@ export class InstancedMeshManager {
             : oldMesh.material.clone();
 
         const newMesh = new InstancedMesh(geometry, material, newMax);
+        newMesh.position.set(this.renderOriginX, this.renderOriginY, 0);
         newMesh.instanceMatrix.setUsage(DynamicDrawUsage);
         newMesh.frustumCulled = false;
         newMesh.count = shapeData.instanceCount;
@@ -956,7 +1009,7 @@ export class InstancedMeshManager {
                 const { instancedMesh, dummy } = shapeData;
                 
                 // We need to update the matrix for this instance
-                dummy.position.set(instance.position.x, instance.position.y, instance.position.z + instance.layerZ);
+                dummy.position.set(instance.position.x - this.renderOriginX, instance.position.y - this.renderOriginY, instance.position.z + instance.layerZ);
                 dummy.rotation.copy(instance.rotation);
                 
                 if (visible) {
@@ -1023,7 +1076,7 @@ export class InstancedMeshManager {
             const instanceIndex = shapeData.instances.get(tileIndex);
             if (instanceIndex !== undefined) {
                 const { instancedMesh, dummy } = shapeData;
-                dummy.position.set(instance.position.x, instance.position.y, instance.position.z + layerZ);
+                dummy.position.set(instance.position.x - this.renderOriginX, instance.position.y - this.renderOriginY, instance.position.z + layerZ);
                 dummy.rotation.copy(instance.rotation);
                 if (instance.visible) {
                     dummy.scale.copy(instance.scale);

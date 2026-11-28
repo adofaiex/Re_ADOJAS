@@ -156,13 +156,7 @@ const FRAGMENT_BY_KIND: Record<FilterKind, string> = {
     fisheye: fisheyeFrag,
 }
 
-/**
- * 原版 ffxSetFilterPlus.SetFilter 的强度 → 组件字段换算。
- * 公式与参数来自 ADOUAC 的 FilterTimeline.IntensityMapOf / FilterCatalog：
- *   .adofai/ADOUAC/Assets/Adouac/Core/Effects/FilterTimeline.cs
- *   .adofai/ADOUAC/Assets/Adouac/Core/Effects/FilterCatalog.Generated.cs
- * 返回值直接写进 shader 的 u_intensity；负数/大于 1 也保留。
- */
+
 function mapFilterIntensity(kind: FilterKind, intensity: number): number {
     switch (kind) {
         case 'pixelate': return intensity * 4
@@ -226,7 +220,7 @@ export class FilterManager {
      * 全局 wet/dry 强度。1 = 原版滤镜全强度；0 = 完全原图。
      * 先临时降到 0.3 做视觉校准；之后可恢复 1。
      */
-    public effectScale = 0.3
+    public effectScale = 0.6
 
     /** SetFilter 里出现 Bloom 时交给 Player 的现有 BloomEffect，避免两套 bloom。 */
     public onBloom: ((enabled: boolean, intensity: number) => void) | null = null

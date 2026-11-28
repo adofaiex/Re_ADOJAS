@@ -8,6 +8,20 @@
 // BOM marker for UTF-8
 const BOM = new Uint8Array([0xef, 0xbb, 0xbf]);
 
+/** Result shape returned by LargeFileParser.parse(). */
+export interface ParsedLevelData {
+  settings?: any;
+  actions?: any[];
+  decorations?: any[];
+  /** Logical angle values (length = value count). */
+  angleData?: any[] | Float32Array;
+  /** Typed fast path only: backing array with one spare slot (count+1). */
+  angleDataFull?: Float32Array;
+  angleDataCount?: number;
+  pathData?: string;
+  [key: string]: any;
+}
+
 /**
  * Find ALL properties at root object level
  * Returns a map of property name -> value start position
@@ -270,6 +284,175 @@ function parseNumberArrayIncremental(
 }
 
 /**
+ * Count values and locate the end of a numeric JSON array without allocating.
+ * Used by the typed fast path so the Float32Array can be sized exactly.
+ */
+function scanNumberArray(buffer: Uint8Array, startPos: number): { count: number; endPos: number } {
+  let i = startPos + 1;
+  let depth = 1;
+  let inString = false;
+  let escapeNext = false;
+  let hasToken = false;
+  let count = 0;
+  const len = buffer.length;
+
+  while (i < len) {
+    const byte = buffer[i];
+    if (escapeNext) {
+      escapeNext = false;
+      i++;
+      continue;
+    }
+    if (byte === 92) {
+      if (inString) escapeNext = true;
+      i++;
+      continue;
+    }
+    if (byte === 34) {
+      inString = !inString;
+      i++;
+      continue;
+    }
+    if (!inString) {
+      if (byte === 91) {
+        depth++;
+        i++;
+        continue;
+      }
+      if (byte === 93) {
+        depth--;
+        if (depth === 0) {
+          if (hasToken) count++;
+          return { count, endPos: i + 1 };
+        }
+        i++;
+        continue;
+      }
+      if (byte === 44) {
+        if (hasToken) count++;
+        hasToken = false;
+        i++;
+        continue;
+      }
+      if (byte !== 32 && byte !== 9 && byte !== 10 && byte !== 13) {
+        hasToken = true;
+      }
+    }
+    i++;
+  }
+  return { count, endPos: len };
+}
+
+/**
+ * Parse a numeric JSON array straight into a Float32Array.
+ *
+ * The old incremental parser built one JS string per number/character
+ * (`currentValue += String.fromCharCode(byte)`) and pushed into `number[]`.
+ * For a 67M-value angleData array that is ~192M tiny string allocations plus a
+ * 536MB boxed/double array. This path scans bytes twice (count + parse) and
+ * writes directly into typed storage; peak memory is just the output array.
+ *
+ * The returned `values` array has one spare slot (count+1) so the level builder
+ * can append the final sentinel tile without copying hundreds of MB.
+ */
+function parseNumberArrayFloat32(
+  buffer: Uint8Array,
+  startPos: number,
+  onProgress?: (percent: number) => void,
+): { values: Float32Array; count: number; endPos: number } | null {
+  if (startPos >= buffer.length || buffer[startPos] !== 91) return null;
+
+  const { count, endPos } = scanNumberArray(buffer, startPos);
+  let values = new Float32Array(Math.max(16, count + 1));
+  let vi = 0;
+  const len = endPos;
+  let i = startPos + 1;
+  const isDigit = (b: number): boolean => b >= 48 && b <= 57;
+
+  while (i < len) {
+    let byte = buffer[i];
+    // Skip separators/whitespace between values.
+    while (i < len && (byte === 44 || byte === 32 || byte === 9 || byte === 10 || byte === 13)) {
+      i++;
+      byte = buffer[i];
+    }
+    if (i >= len || byte === 93) break;
+
+    let negative = false;
+    if (byte === 45) { // -
+      negative = true;
+      i++;
+    } else if (byte === 43) { // +
+      i++;
+    }
+
+    let intPart = 0;
+    let fracPart = 0;
+    let fracDiv = 1;
+    let digits = 0;
+
+    while (i < len && isDigit(buffer[i])) {
+      intPart = intPart * 10 + (buffer[i] - 48);
+      digits++;
+      i++;
+    }
+    if (i < len && buffer[i] === 46) { // .
+      i++;
+      while (i < len && isDigit(buffer[i])) {
+        fracPart = fracPart * 10 + (buffer[i] - 48);
+        fracDiv *= 10;
+        digits++;
+        i++;
+      }
+    }
+
+    let exp = 0;
+    if (i < len && (buffer[i] === 101 || buffer[i] === 69)) { // e / E
+      i++;
+      let expSign = 1;
+      if (i < len && buffer[i] === 45) { expSign = -1; i++; }
+      else if (i < len && buffer[i] === 43) { i++; }
+      let expVal = 0;
+      while (i < len && isDigit(buffer[i])) {
+        expVal = expVal * 10 + (buffer[i] - 48);
+        i++;
+      }
+      exp = expVal * expSign;
+    }
+
+    if (digits === 0) {
+      // Not a number (angleData should never contain this): skip the token.
+      while (i < len && buffer[i] !== 44 && buffer[i] !== 93) i++;
+      if (vi >= values.length) {
+        const next = new Float32Array(values.length * 2);
+        next.set(values);
+        values = next;
+      }
+      values[vi++] = 0;
+      continue;
+    }
+
+    let value = intPart + fracPart / fracDiv;
+    if (exp !== 0) value *= Math.pow(10, exp);
+    if (negative) value = -value;
+
+    if (vi >= values.length) {
+      const next = new Float32Array(values.length * 2);
+      next.set(values);
+      values = next;
+    }
+    values[vi++] = value;
+
+    if (onProgress && (i & 0x3fffff) === 0) {
+      onProgress(Math.round((i / len) * 100));
+    }
+  }
+
+  if (onProgress) onProgress(100);
+  return { values, count: vi, endPos };
+}
+
+/**
  * Parse object array incrementally
  */
 function parseObjectArrayIncremental(
@@ -382,22 +565,29 @@ export class LargeFileParser {
   private onProgress?: (stage: string, percent: number) => void;
   private skipLargeActions: boolean = false;
   private maxActions: number = 0;
+  /**
+   * 把 angleData 直接解析为 Float32Array（附带 count+1 容量），而不是 number[]。
+   * 大物量谱面的紧凑砖块存储本来就是 Float32，直接产出 typed array 可省掉
+   * 数亿次小字符串/数组增长，并把常驻内存从 8B/值降到 4B/值。
+   */
+  private angleDataTyped: boolean = false;
 
   constructor(
     onProgress?: (stage: string, percent: number) => void,
-    options?: { skipLargeActions?: boolean; maxActions?: number }
+    options?: { skipLargeActions?: boolean; maxActions?: number; angleDataTyped?: boolean }
   ) {
     this.onProgress = onProgress;
     if (options) {
       this.skipLargeActions = options.skipLargeActions ?? false;
       this.maxActions = options.maxActions ?? 0;
+      this.angleDataTyped = options.angleDataTyped ?? false;
     }
   }
 
   /**
    * Parse ArrayBuffer - NO MEMORY COPYING
    */
-  parse(input: ArrayBuffer): any {
+  parse(input: ArrayBuffer): ParsedLevelData {
     let view = new Uint8Array(input);
 
     // Strip BOM
@@ -418,7 +608,7 @@ export class LargeFileParser {
     const actionsPos = properties.get('actions') ?? -1;
     const decorationsPos = properties.get('decorations') ?? -1;
 
-    const result: any = {};
+    const result: ParsedLevelData = {};
 
     // Parse settings FIRST (contains hitsound info)
     if (settingsPos !== -1) {
@@ -438,14 +628,31 @@ export class LargeFileParser {
     // Parse angleData
     if (angleDataPos !== -1) {
       if (this.onProgress) this.onProgress('parsing_angleData', 15);
-      const angleResult = parseNumberArrayIncremental(view, angleDataPos, (p) => {
-        if (this.onProgress) {
-          this.onProgress('parsing_angleData', 15 + p * 0.25);
+      if (this.angleDataTyped) {
+        const fast = parseNumberArrayFloat32(view, angleDataPos, (p) => {
+          if (this.onProgress) this.onProgress('parsing_angleData', 15 + p * 0.25);
+        });
+        if (fast) {
+          // `angleData` is the logical view (length = value count); the builder
+          // may use `angleDataFull` (count+1 capacity) as the compact store's
+          // direction array directly, avoiding a 268MB copy.
+          result.angleData = fast.values.subarray(0, fast.count);
+          result.angleDataFull = fast.values;
+          result.angleDataCount = fast.count;
+        } else {
+          const angleResult = parseNumberArrayIncremental(view, angleDataPos);
+          if (angleResult) result.angleData = angleResult.values;
         }
-      });
-      if (angleResult) {
-        result.angleData = angleResult.values;
-        // AngleData parsed
+      } else {
+        const angleResult = parseNumberArrayIncremental(view, angleDataPos, (p) => {
+          if (this.onProgress) {
+            this.onProgress('parsing_angleData', 15 + p * 0.25);
+          }
+        });
+        if (angleResult) {
+          result.angleData = angleResult.values;
+          // AngleData parsed
+        }
       }
     }
 

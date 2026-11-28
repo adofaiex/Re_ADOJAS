@@ -13,6 +13,7 @@ import { DecorationTextureStore } from './DecorationTextures';
 import { ObjectFloorBatchManager } from './ObjectFloorBatch';
 import { evaluateDecorationPose } from '../Decorations/DecorationPose';
 import { decorationFontFamily, ensureDefaultDecorationFont, isDefaultDecorationFontReady } from '../Decorations/DecorationFonts';
+import { getActionIndex } from './ActionIndex';
 
 /**
  * Object(Floor) 装饰是否走实例化批次（true）还是每个装饰各建 mesh（false）。
@@ -3429,11 +3430,18 @@ export class DecorationManager {
 
     private buildDecorationEventsTimeline(): void {
         this.decorationEventsTimeline = [];
-        const actions = this.levelData.actions || [];
+        const actionIndex = getActionIndex(this.levelData);
 
         const totalTiles = this.tileStartTimes.length;
         // 几何拍数（原版 entryBeat）：RepeatEvents Floor 模式角偏移用。
-        const entryBeat = computeEntryBeats(this.tileStartTimes, this.tileBPM, totalTiles);
+        // 没有 Floor 模式 RepeatEvents 时不分配 n×f64。
+        let needsEntryBeat = false;
+        actionIndex.forEach('RepeatEvents', (a) => {
+            if (isEventActive(a) && (a.repeatType ?? 'Beat') !== 'Beat') needsEntryBeat = true;
+        });
+        const entryBeat = needsEntryBeat
+            ? computeEntryBeats(this.tileStartTimes, this.tileBPM, totalTiles)
+            : new Float64Array(0);
         const ebAt = (i: number): number => (i >= 0 && i < entryBeat.length ? entryBeat[i] : 0);
 
         // ── RepeatEvents 表 ────────────────────────────────────────────
@@ -3443,9 +3451,8 @@ export class DecorationManager {
         const repeatTable = new Map<number, Map<string, {
             repetitions: number; interval: number; executeOnCurrentFloor: boolean; gapLength: number;
         }>>();
-        for (const action of actions) {
-            if (!isEventActive(action)) continue;
-            if (action.eventType !== 'RepeatEvents') continue;
+        actionIndex.forEach('RepeatEvents', (action) => {
+            if (!isEventActive(action)) return;
             const floor = action.floor ?? 0;
             if (!repeatTable.has(floor)) repeatTable.set(floor, new Map());
             const sub = repeatTable.get(floor)!;
@@ -3457,7 +3464,7 @@ export class DecorationManager {
             const gapLength = action.gapLength ?? 1;
             const tags = (action.tag ?? '').split(' ').filter((t: string) => t);
             for (const tag of tags) sub.set(tag, { repetitions, interval, executeOnCurrentFloor, gapLength });
-        }
+        });
 
         // ── 收集装饰事件（含 RepeatEvents 展开）并按"宿主 floor"分组 ──
         const byFloor = new Map<number, { event: any; angleOffset: number }[]>();
@@ -3465,8 +3472,12 @@ export class DecorationManager {
             if (!byFloor.has(floor)) byFloor.set(floor, []);
             byFloor.get(floor)!.push({ event, angleOffset });
         };
-        for (const action of actions) {
-            if (action.eventType !== 'MoveDecorations' && action.eventType !== 'SetText' && action.eventType !== 'SetObject') continue;
+        const decoActions: { action: any; order: number }[] = [];
+        for (const type of ['MoveDecorations', 'SetText', 'SetObject']) {
+            actionIndex.forEach(type, (action, order) => decoActions.push({ action, order }));
+        }
+        decoActions.sort((a, b) => a.order - b.order);
+        for (const { action } of decoActions) {
             const baseFloor = action.floor ?? 0;
             const baseAo = action.angleOffset || 0;
             // eventTag 是空格分隔的多个 tag → 拆开后逐个匹配（原版行为），命中最先的一个
