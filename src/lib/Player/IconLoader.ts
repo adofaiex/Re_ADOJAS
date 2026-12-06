@@ -138,27 +138,41 @@ export function getSetSpeedTexture(ratio: number): IconType {
     return 'Speed-';
 }
 
-export function getIconTextureForCustomFloor(trackIcon: string): IconType | null {
+export function getIconTextureForCustomFloor(trackIcon: string, redSwirl = false): IconType | null {
     switch (trackIcon) {
-        case 'Swirl': return 'TwirlB1';
+        case 'Swirl': return redSwirl ? 'TwirlR1' : 'TwirlB1';
         case 'Rabbit':
         case 'DoubleRabbit': return 'Speed+';
         case 'Snail': return 'Speed-';
         case 'DoubleSnail': return 'DoubleSnail';
+        case 'Checkpoint':
+        case 'Portal': return 'End';
+        case 'HoldArrowShort': return 'HoldShort';
+        case 'HoldArrowLong': return 'HoldLong';
+        case 'HoldReleaseShort': return 'ReleaseShort';
+        case 'HoldReleaseLong': return 'ReleaseLong';
+        case 'MultiPlanetTwo': return 'Planets2';
+        case 'MultiPlanetThreeMore': return 'Planets3A';
         default: return null;
     }
 }
 
 // Legacy sprite-based icon loader (kept for decorations)
 const _legacyLoader = new TextureLoader();
+const _legacyIconCache = new Map<string, Texture>();
 
 function loadLegacy(key: string, url: string): Texture {
+    const cached = _legacyIconCache.get(key);
+    if (cached) return cached;
     const tex = _legacyLoader.load(url);
     tex.colorSpace = SRGBColorSpace;
+    _legacyIconCache.set(key, tex);
     return tex;
 }
 
-function loadFlippedLegacy(url: string): Texture {
+function loadFlippedLegacy(key: string, url: string): Texture {
+    const cached = _legacyIconCache.get(key);
+    if (cached) return cached;
     const tex = _legacyLoader.load(url);
     tex.colorSpace = SRGBColorSpace;
     tex.wrapT = RepeatWrapping;
@@ -166,6 +180,7 @@ function loadFlippedLegacy(url: string): Texture {
     tex.offset.y = 1;
     tex.center.set(0.5, 0.5);
     tex.rotation = Math.PI / 2;
+    _legacyIconCache.set(key, tex);
     return tex;
 }
 
@@ -174,9 +189,16 @@ const _sp = () => loadLegacy('Speed+', speedPlusUrl);
 const _sm = () => loadLegacy('Speed-', speedMinusUrl);
 const _ds = () => loadLegacy('DoubleSnail', doubleSnailUrl);
 const _tb1 = () => loadLegacy('TwirlB1', twirlB1Url);
-const _tb1n = () => loadFlippedLegacy(twirlB1Url);
+const _tb1n = () => loadFlippedLegacy('TwirlB-1', twirlB1Url);
 const _tr1 = () => loadLegacy('TwirlR1', twirlR1Url);
-const _tr1n = () => loadFlippedLegacy(twirlR1Url);
+const _tr1n = () => loadFlippedLegacy('TwirlR-1', twirlR1Url);
+const _hs = () => loadLegacy('HoldShort', dlcHoldShortUrl);
+const _hl = () => loadLegacy('HoldLong', dlcHoldLongUrl);
+const _rs = () => loadLegacy('ReleaseShort', dlcReleaseShortUrl);
+const _rl = () => loadLegacy('ReleaseLong', dlcReleaseLongUrl);
+const _p2 = () => loadLegacy('Planets2', dlcPlanets2Url);
+const _p3a = () => loadLegacy('Planets3A', dlcPlanets3aUrl);
+const _p3b = () => loadLegacy('Planets3B', dlcPlanets3bUrl);
 
 export function getIconTexture(type: IconType): Texture {
     switch (type) {
@@ -188,7 +210,13 @@ export function getIconTexture(type: IconType): Texture {
         case 'TwirlB-1': return _tb1n();
         case 'TwirlR1': return _tr1();
         case 'TwirlR-1': return _tr1n();
-        // 新事件图标只用于图集（UV）渲染；装饰贴图请求回退到 End
+        case 'HoldShort': return _hs();
+        case 'HoldLong': return _hl();
+        case 'ReleaseShort': return _rs();
+        case 'ReleaseLong': return _rl();
+        case 'Planets2': return _p2();
+        case 'Planets3A': return _p3a();
+        case 'Planets3B': return _p3b();
         default: return _e();
     }
 }
@@ -301,7 +329,6 @@ export function ensureTintedPlanetTexture(colorHex: number): Promise<Texture> {
 export function configurePlanetTexture(tex: Texture): Texture {
     tex.repeat.set(1 / PLANET_FRAME_COUNT, 1);
     tex.offset.set(0, 0);
-    tex.needsUpdate = true;
     return tex;
 }
 
@@ -316,18 +343,111 @@ export function applyPlanetFrame(tex: Texture, timeSec: number): void {
     tex.offset.x = planetFrameIndex(timeSec) / PLANET_FRAME_COUNT;
 }
 
+let _whitePlanetTex: Texture | null = null;
+let _whitePlanetPending: Promise<Texture> | null = null;
+
 /**
- * planetColorType 预设颜色（SetPlanetColorType 用到的预设表）。
+ * 构建 11 帧白色行星本体贴图（从 planet_red 提取中心高亮细节并保持透明边缘），
+ * 以便 Gold / Overseer / Custom / Rainbow 经由 MeshBasicMaterial.color 染色时不发黑。
+ */
+function buildWhitePlanetTexture(img: HTMLImageElement): Texture {
+    if (_whitePlanetTex) return _whitePlanetTex;
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(img, 0, 0);
+    const imageData = ctx.getImageData(0, 0, width, height);
+    const data = imageData.data;
+    let maxDetail = 1;
+    for (let p = 0; p < data.length; p += 4) {
+        const d = (data[p + 1] + data[p + 2]) * 0.5;
+        if (d > maxDetail) maxDetail = d;
+    }
+    for (let p = 0; p < data.length; p += 4) {
+        const lum = Math.min(1, ((data[p + 1] + data[p + 2]) * 0.5) / maxDetail);
+        const shade = Math.round(210 + 45 * lum);
+        data[p] = shade;
+        data[p + 1] = shade;
+        data[p + 2] = shade;
+    }
+    ctx.putImageData(imageData, 0, 0);
+    const tex = new CanvasTexture(canvas);
+    tex.colorSpace = SRGBColorSpace;
+    tex.minFilter = LinearFilter;
+    tex.magFilter = LinearFilter;
+    configurePlanetTexture(tex);
+    _whitePlanetTex = tex;
+    return tex;
+}
+
+export function getWhitePlanetTexture(): Texture {
+    if (_whitePlanetTex) return _whitePlanetTex;
+    const img = _planetRed().image as HTMLImageElement | undefined;
+    if (!img || !(img.naturalWidth > 0)) return _planetRed();
+    return buildWhitePlanetTexture(img);
+}
+
+export function ensureWhitePlanetTexture(): Promise<Texture> {
+    if (_whitePlanetTex) return Promise.resolve(_whitePlanetTex);
+    if (!_whitePlanetPending) {
+        _whitePlanetPending = loadImage(planetRedUrl)
+            .then(img => buildWhitePlanetTexture(img))
+            .catch(() => _planetRed());
+    }
+    return _whitePlanetPending;
+}
+
+let _softGlowTex: Texture | null = null;
+
+/** 生成径向柔和光晕贴图（Planet Glow / Floor topGlow 共用，AdditiveBlending）。 */
+export function getSoftGlowTexture(): Texture {
+    if (_softGlowTex) return _softGlowTex;
+    const size = 64;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    const imageData = ctx.createImageData(size, size);
+    const data = imageData.data;
+    const half = (size - 1) * 0.5;
+    for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+            const dx = (x - half) / half;
+            const dy = (y - half) / half;
+            const d = Math.min(1, Math.hypot(dx, dy));
+            const falloff = Math.pow(1 - d, 2.2);
+            const a = Math.round(falloff * 255);
+            const idx = (y * size + x) * 4;
+            data[idx] = 255;
+            data[idx + 1] = 255;
+            data[idx + 2] = 255;
+            data[idx + 3] = a;
+        }
+    }
+    ctx.putImageData(imageData, 0, 0);
+    const tex = new CanvasTexture(canvas);
+    tex.colorSpace = SRGBColorSpace;
+    tex.minFilter = LinearFilter;
+    tex.magFilter = LinearFilter;
+    _softGlowTex = tex;
+    return tex;
+}
+
+/**
+ * planetColorType 预设颜色（SetPlanetColorType / ADOUAC PlanetTails 预设表）。
  * Custom / 未设置返回 null，表示"用事件自身的 planetColor"。
- * 数值：DefaultRed 0xff0000 / DefaultBlue 0x0000ff /
- * Gold 0xffdb5a / Overseer 0x002633。
+ * 数值：DefaultRed #ff0000 / DefaultBlue #0000ff /
+ * Gold #ffe601 (ADOUAC 1,0.902,0.004) / Overseer #1ba5c8 (ADOUAC 9/85,0.647,40/51)。
  */
 export function planetPresetColor(planetColorType: string | undefined): string | null {
     switch (planetColorType) {
         case 'DefaultRed': return '#ff0000';
         case 'DefaultBlue': return '#0000ff';
-        case 'Gold': return '#ffdb5a';
-        case 'Overseer': return '#002633';
+        case 'Gold': return '#ffe601';
+        case 'Overseer': return '#1ba5c8';
         default: return null; // Custom / undefined
     }
 }

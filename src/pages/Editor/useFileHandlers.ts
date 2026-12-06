@@ -357,11 +357,14 @@ export function useFileHandlers({
       loadVideo: (url) => {
         try { previewerRef.current?.loadVideo(url) } catch {}
       },
-      registerDecorationImage: (name, url) => {
-        try { previewerRef.current?.registerDecorationImage?.(name, url) } catch {}
+      registerDecorationImage: (name, url, blob, deferLoad) => {
+        try { previewerRef.current?.registerDecorationImage?.(name, url, blob, deferLoad) } catch {}
       },
       registerCustomBGImage: (name, url) => {
         try { previewerRef.current?.registerCustomBGImage?.(name, url) } catch {}
+      },
+      preloadDecorationTextures: async () => {
+        try { return (await previewerRef.current?.preloadDecorationTextures?.()) ?? 0 } catch { return 0 }
       },
     })
   }
@@ -610,9 +613,10 @@ export function useFileHandlers({
             if (imageBlob && previewerRef.current?.registerDecorationImage) {
               const imageUrl = URL.createObjectURL(imageBlob)
               // 同时注册：ZIP 内完整路径（嵌套文件夹精确命中）+ JSON 引用名（basename 兜底）
-              previewerRef.current.registerDecorationImage(imageFile, imageUrl)
+              // ZIP 批量注册先 deferLoad，等所有资产注册完毕后由 preloadDecorationTextures 统一受控解码。
+              previewerRef.current.registerDecorationImage(imageFile, imageUrl, imageBlob, true)
               if (imageName !== imageFile) {
-                previewerRef.current.registerDecorationImage(imageName, imageUrl)
+                previewerRef.current.registerDecorationImage(imageName, imageUrl, imageBlob, true)
               }
               assetBlobsRef.current.set(imageName, { blob: imageBlob, kind: 'decor' })
               loadedImages++
@@ -783,7 +787,7 @@ export function useFileHandlers({
           const name = m.name.slice('decor/'.length)
           const blob = bytesToBlob(m.data)
           const url = URL.createObjectURL(blob)
-          previewerRef.current?.registerDecorationImage?.(name, url)
+          previewerRef.current?.registerDecorationImage?.(name, url, blob, true)
           assetBlobsRef.current.set(name, { blob, kind: 'decor' })
           registered++
         } else if (m.name.startsWith('bg/')) {
@@ -971,7 +975,7 @@ export function useFileHandlers({
 
         // Register with decoration manager
         if (previewerRef.current.registerDecorationImage) {
-          previewerRef.current.registerDecorationImage(filename, url)
+          previewerRef.current.registerDecorationImage(filename, url, file, true)
           loadedFiles.push(filename)
           assetBlobsRef.current.set(filename, { blob: file, kind: 'decor' })
         }

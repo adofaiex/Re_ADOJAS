@@ -1,6 +1,6 @@
 import { Vector3, Euler, Mesh, ShaderMaterial } from 'three';
 import { getEasingFunction } from './WasmEasing';
-import { isEventActive, isFieldEnabled } from './EventUtils';
+import { isEventActive, isEnabled, isFieldEnabled } from './EventUtils';
 import { debugLog } from './DebugLog';
 import type { TileBases } from './TileBases';
 import { buildActionIndex } from './ActionIndex';
@@ -13,6 +13,8 @@ export interface Keyframe {
     time: number;
     value: number;
     ease: string | null;
+    origDuration?: number;
+    origEndValue?: number;
 }
 
 /**
@@ -67,6 +69,7 @@ export class TimelineManager {
     private lastTriggerIndex: number = -1;
 
     private _animatedTileIndices: Set<number> = new Set();
+    private _mutatedTileProps: Set<string> = new Set();
     private _tileRanges: { tileIdx: number; start: number; end: number }[] = [];
     private _tileRangePrefixMaxEnd: number[] = [];
     private _tileRangesSorted: boolean = false;
@@ -181,7 +184,7 @@ export class TimelineManager {
             // 但正常谱面 Decode 会用 LevelEditorProperties 里 interval 的默认值(1)补全；
             // 兜成 0 会让缺省 interval 的 Beat 事件变成 Floor 语义，故沿用 1。
             const interval = isBeat ? (action.interval ?? 1) : -1;
-            const executeOnCurrentFloor = action.executeOnCurrentFloor ?? false;
+            const executeOnCurrentFloor = isEnabled(action.executeOnCurrentFloor, false);
             const gapLength = action.gapLength ?? 1;
             const tags = (action.tag ?? '').split(' ').filter((t: string) => t);
             for (const tag of tags) {
@@ -200,7 +203,7 @@ export class TimelineManager {
             // RepeatEvents 表里查，命中第一个就 break（不是拿整串去比较）。
             // 整串比较会导致 `eventTag: "cam1 move"` 这类事件永远匹配不到重复表。
             let repeatInfo: { repetitions: number; interval: number; executeOnCurrentFloor: boolean; gapLength: number } | undefined;
-            const repeatSub = repeatTable.get(action.floor);
+            const repeatSub = repeatTable.get(action.floor ?? 0);
             if (repeatSub) {
                 const tagList = (action.eventTag ?? '').split(' ').filter((t: string) => t);
                 for (const tg of tagList) {
@@ -211,7 +214,7 @@ export class TimelineManager {
 
             if (repeatInfo) {
                 const info = repeatInfo;
-                const baseFloor = action.floor;
+                const baseFloor = action.floor ?? 0;
                 // 原版 `flag11 = num33 > 0f`，即 interval > 0 才是 Beat 模式
                 // （不是看 repeatType：repeatType 只决定取 repetitions 还是 floorCount）。
                 const isBeatMode = info.interval > 0;
@@ -355,11 +358,11 @@ export class TimelineManager {
             if (!entity.startsWith('tile:')) continue;
             const tileIdx = parseInt(entity.slice(5), 10);
             if (isNaN(tileIdx)) continue;
-            for (const kfs of props.values()) {
+            for (const [propName, kfs] of props) {
                 // >1 关键帧 = 该属性真的有关键帧变化（buildTileMoveTrack 写下的 time-0
-                // base 初值只有 1 帧）。不能用 last.time > 0 判定：只发生在 countdown
-                // （负时间）里的 MoveTrack/Appear 会被漏掉，导致"该动的砖没动"。
-                if (kfs.length > 1) {
+                // base 初值只有 1 帧）。若 t <= 0 的 duration=0 事件覆盖了 time-0 初值，
+                // 也会留下 1 帧，此时由 _mutatedTileProps 标明它确实被 MoveTrack 改过。
+                if (kfs.length > 1 || (kfs.length === 1 && this._mutatedTileProps.has(`${tileIdx}:${propName}`))) {
                     indices.add(tileIdx);
                     break;
                 }
@@ -379,16 +382,13 @@ export class TimelineManager {
             const props = this.timelines.get(`tile:${tileIdx}`);
             if (!props) continue;
             let start = Infinity, end = -Infinity;
-            for (const kfs of props.values()) {
+            for (const [propName, kfs] of props) {
                 const n = kfs.length;
                 if (n === 0) continue;
-                // 动画起点：ease != null 的首帧是 tween 起点（含从 time 0 起的 tween）；
-                // 否则跳过 time-0 的 base 初值，用其后第一帧。只有初值（n === 1）的属性
-                // 没有动画，不参与窗口——否则全局 appear 动画会让每块"还没到的砖"
-                // 在 [0, entry] 内一直算作 active（O(n) 每帧）。
+                const mutatedSingle = n === 1 && this._mutatedTileProps.has(`${tileIdx}:${propName}`);
                 const firstAnim = kfs[0].ease != null
                     ? kfs[0].time
-                    : (n > 1 ? kfs[1].time : Infinity);
+                    : (n > 1 ? kfs[1].time : (mutatedSingle ? kfs[0].time : Infinity));
                 if (firstAnim === Infinity) continue;
                 if (firstAnim < start) start = firstAnim;
                 const last = kfs[n - 1].time;
@@ -451,6 +451,38 @@ export class TimelineManager {
         for (let i = lo - 1; i >= 0; i--) {
             if (prefixMax[i] <= time) break;
             if (ranges[i].end > time) {
+                result.push(ranges[i].tileIdx);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Returns tile indices whose animation window overlaps `[min(fromTime, toTime), max(fromTime, toTime)]`.
+     * Prevents short (e.g. duration=0 with RANGE_GRACE) MoveTrack animations from being
+     * skipped completely during low-FPS frames or fast camera sweeps.
+     */
+    public getActiveTileIndicesInWindow(fromTime: number, toTime: number): number[] {
+        if (!this._tileRangesSorted || this._tileRanges.length === 0) {
+            return Array.from(this._animatedTileIndices);
+        }
+        const minT = Math.min(fromTime, toTime);
+        const maxT = Math.max(fromTime, toTime);
+        const ranges = this._tileRanges;
+        const prefixMax = this._tileRangePrefixMaxEnd;
+        let lo = 0, hi = ranges.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (ranges[mid].start <= maxT) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        const result: number[] = [];
+        for (let i = lo - 1; i >= 0; i--) {
+            if (prefixMax[i] < minT) break;
+            if (ranges[i].end >= minT) {
                 result.push(ranges[i].tileIdx);
             }
         }
@@ -536,6 +568,7 @@ export class TimelineManager {
             if (opacity != null) props.push(['opacity', targetOp]);
 
             for (const [prop, target] of props) {
+                this._mutatedTileProps.add(`${tileIdx}:${prop}`);
                 const kfs0 = this.timelines.get(`tile:${tileIdx}`)!.get(prop)!;
                 const fallback = kfs0.length > 0 ? kfs0[0].value : 0;
                 if (eventDuration <= 0) {
@@ -574,23 +607,36 @@ export class TimelineManager {
         return kfs;
     }
 
-    private instantKeyframe(entity: string, property: string, time: number, value: number): void {
-        // Ensure the timeline exists so a zero-duration event that is the first
-        // thing on a property still registers.
-        const kfs = this.ensureTimeline(entity, property);
-
-        // Kill(complete:true) semantics: a zero-duration event discards
-        // any in-flight tween of the same property. Without this, a superseded
-        // tween's end keyframe (after `time`) survives and "resurrects" later.
-        this.removeAfter(kfs, time - KEY_EPS);
-        const idx = this.findKeyframeIndex(kfs, time);
-        if (idx >= 0 && Math.abs(kfs[idx].time - time) < KEY_EPS) {
-            kfs[idx].value = value;
-            kfs[idx].ease = null;
-        } else {
-            kfs.push({ time, value, ease: null });
-            kfs.sort((a, b) => a.time - b.time);
+    private captureSeveredTail(kfs: Keyframe[], time: number): Keyframe | null {
+        let lastBeforeIdx = this.findKeyframeIndex(kfs, time - KEY_EPS);
+        while (lastBeforeIdx >= 0 && kfs[lastBeforeIdx].time >= time - KEY_EPS) {
+            lastBeforeIdx--;
         }
+        if (lastBeforeIdx >= 0 && lastBeforeIdx + 1 < kfs.length) {
+            const left = kfs[lastBeforeIdx];
+            const right = kfs[lastBeforeIdx + 1];
+            if (left.ease !== null) {
+                left.origDuration = left.origDuration ?? (right.time - left.time);
+                left.origEndValue = left.origEndValue ?? right.value;
+                return {
+                    time,
+                    value: this.interpolateTimelinePair(left, right, time),
+                    ease: null,
+                };
+            }
+        }
+        return null;
+    }
+
+    private instantKeyframe(entity: string, property: string, time: number, value: number): void {
+        const kfs = this.ensureTimeline(entity, property);
+        const severedTail = this.captureSeveredTail(kfs, time);
+
+        // Kill(complete:true) semantics: wipe any keyframe within ±KEY_EPS and later,
+        // so floating-point ties across floors never leave a ghost endpoint after `time`.
+        this.removeAfter(kfs, time - KEY_EPS);
+        if (severedTail) kfs.push(severedTail);
+        kfs.push({ time, value, ease: null });
     }
 
     private removeAfter(kfs: Keyframe[], time: number): void {
@@ -723,13 +769,15 @@ export class TimelineManager {
         // with duration 0 set the target immediately, so never interpolate from one.
         if (left.ease == null) return left.value;
 
-        let progress = (time - left.time) / range;
+        const dur = (left.origDuration && left.origDuration > 1e-12) ? left.origDuration : range;
+        const endVal = left.origEndValue !== undefined ? left.origEndValue : right.value;
+        let progress = Math.min(1, Math.max(0, (time - left.time) / dur));
         if (left.ease !== 'Linear.easeNone' && left.ease !== 'Linear') {
             const fn = getEasingFunction(left.ease);
             progress = fn(progress);
         }
 
-        return left.value + (right.value - left.value) * progress;
+        return left.value + (endVal - left.value) * progress;
     }
 
     public *sampleAllPosition(time: number): IterableIterator<[number, { x: number; y: number }]> {
@@ -838,6 +886,8 @@ export class TimelineManager {
         if (prevIdx >= 0 && Math.abs(kfs[prevIdx].time - time) < KEY_EPS) {
             kfs[prevIdx].value = value;
             kfs[prevIdx].ease = ease;
+            delete kfs[prevIdx].origDuration;
+            delete kfs[prevIdx].origEndValue;
             return;
         }
         kfs.push({ time, value, ease });
@@ -878,37 +928,39 @@ export class TimelineManager {
      */
     public addTweenKillComplete(entity: string, property: string, startTime: number, endTime: number, fallbackStart: number, endValue: number, ease: string): void {
         const kfs = this.ensureTimeline(entity, property);
-        const prevIdx = this.findKeyframeIndex(kfs, startTime);
+        const idx = this.findKeyframeIndex(kfs, startTime + KEY_EPS);
 
         let actualStart: number;
-        let severedTail: Keyframe | null = null;
-        if (prevIdx >= 0 && prevIdx < kfs.length - 1) {
-            const left = kfs[prevIdx];
-            const right = kfs[prevIdx + 1];
+        if (idx >= 0 && idx < kfs.length - 1) {
+            const left = kfs[idx];
+            const right = kfs[idx + 1];
             const insideActive = left.ease !== null
                 && left.time <= startTime + KEY_EPS
                 && right.time > startTime + KEY_EPS;
             if (insideActive) {
                 // Kill(complete:true): old tween jumps to its end at startTime.
-                actualStart = right.value;
-                if (left.time < startTime - KEY_EPS) {
-                    // Keep the old curve playable up to the snap point.
-                    severedTail = { time: startTime, value: this.interpolateTimeline(kfs, prevIdx, startTime), ease: left.ease };
-                }
+                actualStart = left.origEndValue ?? right.value;
             } else {
-                actualStart = Math.abs(kfs[prevIdx].time - startTime) < KEY_EPS ? kfs[prevIdx].value : this.interpolateTimeline(kfs, prevIdx, startTime);
+                actualStart = Math.abs(left.time - startTime) <= KEY_EPS
+                    ? left.value
+                    : this.interpolateTimeline(kfs, idx, startTime);
             }
-        } else if (prevIdx >= 0) {
-            actualStart = kfs[prevIdx].value;
+        } else if (idx >= 0) {
+            actualStart = kfs[idx].value;
         } else {
             actualStart = kfs[0]?.value ?? fallbackStart;
         }
 
-        this.removeAfter(kfs, startTime + KEY_EPS);
+        const severedTail = this.captureSeveredTail(kfs, startTime);
+
+        this.removeAfter(kfs, startTime - KEY_EPS);
         if (severedTail) kfs.push(severedTail);
-        kfs.push({ time: startTime, value: actualStart, ease });
-        kfs.push({ time: endTime, value: endValue, ease: null });
-        if (kfs.length > 1) kfs.sort((a, b) => a.time - b.time);
+        if (endTime <= startTime + 1e-12) {
+            kfs.push({ time: startTime, value: endValue, ease: null });
+        } else {
+            kfs.push({ time: startTime, value: actualStart, ease });
+            kfs.push({ time: endTime, value: endValue, ease: null });
+        }
     }
 
     /**
@@ -916,7 +968,6 @@ export class TimelineManager {
      * Only removes keyframes BETWEEN startTime and endTime, preserving
      * existing keyframes after endTime (e.g. MoveTrack keyframes that
      * should take effect after a disappear animation completes).
-     * Uses addKeyframe to handle duplicates at start/end times.
      */
     private pushTween(entity: string, property: string, startTime: number, endTime: number, endValue: number, ease: string, fallbackStart: number): void {
         const kfs = this.ensureTimeline(entity, property);
@@ -927,13 +978,20 @@ export class TimelineManager {
 
         // Only remove keyframes strictly between start and end
         for (let i = kfs.length - 1; i >= 0; i--) {
-            if (kfs[i].time > startTime + KEY_EPS && kfs[i].time < endTime) {
+            if (kfs[i].time > startTime + KEY_EPS && kfs[i].time < endTime - KEY_EPS) {
                 kfs.splice(i, 1);
             }
         }
 
         this.addKeyframe(entity, property, startTime, actualStart, ease);
-        this.addKeyframe(entity, property, endTime, endValue, null);
+        // If an outgoing tween starts right at endTime, insert our endpoint keyframe
+        // immediately BEFORE it instead of overwriting its `ease` with `null`.
+        const endIdx = this.findKeyframeIndex(kfs, endTime);
+        if (endIdx >= 0 && Math.abs(kfs[endIdx].time - endTime) < KEY_EPS && kfs[endIdx].ease !== null) {
+            kfs.splice(endIdx, 0, { time: endTime, value: endValue, ease: null });
+        } else {
+            this.addKeyframe(entity, property, endTime, endValue, null);
+        }
     }
 
     private removeBetween(kfs: Keyframe[], start: number, end: number): void {

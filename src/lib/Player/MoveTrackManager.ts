@@ -18,6 +18,7 @@ export class MoveTrackManager {
     ) => void;
 
     private currentTime: number = 0;
+    private lastTime: number | null = null;
     private activeTileIndices: Set<number> = new Set();
     private pendingFinalApply: Set<number> = new Set();
 
@@ -81,7 +82,9 @@ export class MoveTrackManager {
         // Only process tiles whose animation time window covers the current time.
         // Uses pre-computed sorted ranges + binary search — avoids iterating ALL
         // animated tiles (which can be 180k+ for levels with global appear animations).
-        const activeNow = this.timelineManager.getActiveTileIndicesAt(time);
+        const activeNow = this.lastTime !== null
+            ? this.timelineManager.getActiveTileIndicesInWindow(this.lastTime, time)
+            : this.timelineManager.getActiveTileIndicesAt(time);
         for (let ai = 0; ai < activeNow.length; ai++) {
             const tileIdx = activeNow[ai];
             const mesh = this.tiles.get(tileIdx.toString());
@@ -128,6 +131,7 @@ export class MoveTrackManager {
             }
             this.pendingFinalApply.clear();
         }
+        this.lastTime = time;
     }
 
     public getPlanetFollowOffset(tileIndex: number, currentTime: number): { x: number; y: number; rotation: number } {
@@ -158,6 +162,7 @@ export class MoveTrackManager {
 
     public fastForwardTo(targetTime: number): void {
         this.currentTime = targetTime;
+        this.lastTime = targetTime;
         if (!this.tiles) return;
 
         // 反向 seek 也要能把"未来的姿态"退回：对**当前有 mesh 的每一块砖**按目标
@@ -214,6 +219,7 @@ export class MoveTrackManager {
 
     public reset(): void {
         this.debugPlayId = ++MoveTrackManager.playCounter;
+        this.lastTime = null;
         this.activeTileIndices.clear();
         this.pendingFinalApply.clear();
         const playLabel = `[MoveTrackManager][Play#${this.debugPlayId}]`;

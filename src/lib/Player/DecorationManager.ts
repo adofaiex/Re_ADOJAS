@@ -1,8 +1,8 @@
-import { Group, Mesh, Sprite, Vector2, Color, Texture, MeshBasicMaterial, SpriteMaterial, Material, CanvasTexture, CircleGeometry, BufferGeometry, BufferAttribute, SRGBColorSpace, DoubleSide, Scene, PlaneGeometry, Vector3, WebGLRenderTarget, Float32BufferAttribute, NormalBlending, AdditiveBlending, MultiplyBlending, CustomBlending, AddEquation, ReverseSubtractEquation, OneFactor, OneMinusSrcColorFactor, OneMinusSrcAlphaFactor, LinearFilter, LinearMipMapLinearFilter, NearestFilter, RepeatWrapping, ClampToEdgeWrapping, Blending, AlwaysStencilFunc, EqualStencilFunc, NotEqualStencilFunc, ReplaceStencilOp, KeepStencilOp } from 'three';
+import { Group, Mesh, Sprite, Vector2, Color, Texture, MeshBasicMaterial, SpriteMaterial, Material, CanvasTexture, CircleGeometry, BufferGeometry, BufferAttribute, SRGBColorSpace, DoubleSide, Scene, PlaneGeometry, Vector3, WebGLRenderTarget, Float32BufferAttribute, NormalBlending, AdditiveBlending, MultiplyBlending, CustomBlending, AddEquation, ReverseSubtractEquation, OneFactor, SrcAlphaFactor, OneMinusSrcColorFactor, OneMinusSrcAlphaFactor, LinearFilter, LinearMipMapLinearFilter, NearestFilter, RepeatWrapping, ClampToEdgeWrapping, Blending, AlwaysStencilFunc, EqualStencilFunc, NotEqualStencilFunc, ReplaceStencilOp, KeepStencilOp } from 'three';
 import { TimelineManager, computeEntryBeats } from './TimelineManager';
 import createTrackMesh, { BASE_FRUSTUM_SIZE, DECO_SIZE_SCALE, DECO_POSITION_SCALE, LOCAL_TILE_SPACING, baseFrustumSizeForShape, decoSizeScaleForShape, officialTileSizeForShape } from '../Geo/mesh_reserve';
-import { isEventActive, isEnabled } from './EventUtils';
-import { getIconTexture, getIconTextureForCustomFloor, createIconSprite, getPlanetTexture, planetPresetColor, configurePlanetTexture, applyPlanetFrame } from './IconLoader';
+import { isEventActive, isEnabled, isFieldEnabled } from './EventUtils';
+import { getIconTexture, getIconTextureForCustomFloor, getPlanetTexture, getWhitePlanetTexture, ensureWhitePlanetTexture, getSoftGlowTexture, planetPresetColor, configurePlanetTexture, applyPlanetFrame } from './IconLoader';
 import type { IconType } from './IconLoader';
 import type { TilePositions } from './TileAccess';
 import { debugLog } from './DebugLog';
@@ -48,6 +48,13 @@ import type { TileColorConfig } from './TileColorManager';
 
 
 
+function normalizeObjectType(raw: unknown): 'Floor' | 'Planet' | 'PlayerBubble' {
+    if (raw === 'Floor' || raw === 0 || raw === undefined || raw === null) return 'Floor';
+    if (raw === 'Planet' || raw === 1) return 'Planet';
+    if (raw === 'PlayerBubble' || raw === 2) return 'PlayerBubble';
+    return 'Planet';
+}
+
 // ── Object 装饰物 Planet：与玩家 Planet 一致的球体 + 拖尾参数 ──
 /** 粒子装饰（AddParticle）临时禁用开关：置 true 恢复创建/更新。
  *  禁用时 AddParticle 事件完全跳过（不入 pending，避免反复重试）。 */
@@ -79,15 +86,12 @@ function parseDecoColor(hex: any, fallback: string = 'ffffff'): [string, number]
         return ['#' + raw.slice(0, 6), 1];
     }
     if (typeof hex === 'number') {
-        // 0xRRGGBB / 0xRRGGBBAA
+        // 0xRRGGBB / 0xAARRGGBB
         const n = hex >>> 0;
-        if (n > 0xffffff) {
-            const alpha = ((n >>> 24) & 0xff) / 255;
-            return ['#' + ((n >>> 16) & 0xff).toString(16).padStart(2, '0')
-                + ((n >>> 8) & 0xff).toString(16).padStart(2, '0')
-                + (n & 0xff).toString(16).padStart(2, '0'), alpha];
-        }
-        return ['#' + (n & 0xff).toString(16).padStart(2, '0') + ((n >>> 8) & 0xff).toString(16).padStart(2, '0') + ((n >>> 16) & 0xff).toString(16).padStart(2, '0'), 1];
+        const alpha = n > 0xffffff ? (((n >>> 24) & 0xff) / 255) : 1;
+        return ['#' + ((n >>> 16) & 0xff).toString(16).padStart(2, '0')
+            + ((n >>> 8) & 0xff).toString(16).padStart(2, '0')
+            + (n & 0xff).toString(16).padStart(2, '0'), alpha];
     }
     if (Array.isArray(hex)) {
         // [r, g, b] 或 [r, g, b, a]（0..1）
@@ -166,8 +170,9 @@ function isBatchableBlendMode(mode: DecorationBlendMode): boolean {
 function applyDecoBlendMode(mat: any, mode: DecorationBlendMode): void {
     switch (mode) {
         case DecorationBlendMode.Screen:
-            // 1-(1-a)(1-b) = a + b(1-a)
+            // 1-(1-a)(1-b) = a + b(1-a)（乘 alpha 需要 premultipliedAlpha）
             mat.blending = CustomBlending;
+            mat.premultipliedAlpha = true;
             mat.blendSrc = OneFactor;
             mat.blendDst = OneMinusSrcColorFactor;
             mat.blendSrcAlpha = OneFactor;
@@ -176,7 +181,7 @@ function applyDecoBlendMode(mat: any, mode: DecorationBlendMode): void {
         case DecorationBlendMode.Difference:
             mat.blending = CustomBlending;
             mat.blendEquation = ReverseSubtractEquation;
-            mat.blendSrc = OneFactor;
+            mat.blendSrc = SrcAlphaFactor;
             mat.blendDst = OneFactor;
             break;
         case DecorationBlendMode.Subtract:
@@ -214,6 +219,101 @@ function applyDecoBlendMode(mat: any, mode: DecorationBlendMode): void {
  * 必须是**不同的**遮罩，用深度范围拼进 key 才能分开。
  */
 const NO_TAG_MASK = 'NO TAG';
+
+/** 官方 tag 解析：按空格拆分，仅当结果为空时才归入单一字面量 'NO TAG'（绝不拆成 ['NO','TAG']）。 */
+function parseDecoTags(raw: unknown): string[] {
+    if (typeof raw !== 'string') return [NO_TAG_MASK];
+    const parts = raw.split(' ').filter(Boolean);
+    return parts.length > 0 ? parts : [NO_TAG_MASK];
+}
+
+interface RichTextRun {
+    text: string;
+    color: string;
+    bold: boolean;
+    italic: boolean;
+    sizeScale: number;
+}
+
+const UNITY_NAMED_COLORS: Record<string, string> = {
+    aqua: '#00ffff', black: '#000000', blue: '#0000ff', brown: '#a52a2a',
+    cyan: '#00ffff', darkblue: '#0000a0', fuchsia: '#ff00ff', green: '#008000',
+    grey: '#808080', gray: '#808080', lightblue: '#add8e6', lime: '#00ff00',
+    magenta: '#ff00ff', maroon: '#800000', navy: '#000080', olive: '#808000',
+    orange: '#ffa500', purple: '#800080', red: '#ff0000', silver: '#c0c0c0',
+    teal: '#008080', white: '#ffffff', yellow: '#ffff00',
+};
+
+function normalizeRichColor(raw: string): string {
+    const t = raw.trim().replace(/^['"]|['"]$/g, '');
+    const named = UNITY_NAMED_COLORS[t.toLowerCase()];
+    if (named) return named;
+    if (t.startsWith('#')) {
+        const hex = t.slice(1);
+        if (hex.length === 8) {
+            const r = parseInt(hex.slice(0, 2), 16);
+            const g = parseInt(hex.slice(2, 4), 16);
+            const b = parseInt(hex.slice(4, 6), 16);
+            const a = parseInt(hex.slice(6, 8), 16) / 255;
+            if (Number.isFinite(r + g + b + a)) return `rgba(${r},${g},${b},${a.toFixed(3)})`;
+        }
+        return '#' + hex.slice(0, 6);
+    }
+    return t || '#ffffff';
+}
+
+/** 解析 Unity UGUI 富文本标签（<color>, <b>, <i>, <size>），返回逐行样式片段。 */
+function parseUnityRichTextLines(rawText: string, baseFontSize: number): RichTextRun[][] {
+    const colorStack: string[] = ['#ffffff'];
+    const sizeStack: number[] = [1];
+    let boldDepth = 0;
+    let italicDepth = 0;
+
+    const lines: RichTextRun[][] = [[]];
+    const tagRe = /<\/?(?:color|b|i|size)(?:=[^>\r\n]*)?>/gi;
+    let lastIndex = 0;
+
+    const pushText = (chunk: string): void => {
+        if (!chunk) return;
+        const parts = chunk.split('\n');
+        for (let p = 0; p < parts.length; p++) {
+            if (p > 0) lines.push([]);
+            if (parts[p].length > 0) {
+                lines[lines.length - 1].push({
+                    text: parts[p],
+                    color: colorStack[colorStack.length - 1],
+                    bold: boldDepth > 0,
+                    italic: italicDepth > 0,
+                    sizeScale: sizeStack[sizeStack.length - 1],
+                });
+            }
+        }
+    };
+
+    let m: RegExpExecArray | null;
+    while ((m = tagRe.exec(rawText)) !== null) {
+        if (m.index > lastIndex) pushText(rawText.slice(lastIndex, m.index));
+        const tag = m[0];
+        const lower = tag.toLowerCase();
+        if (lower === '<b>') boldDepth++;
+        else if (lower === '</b>') boldDepth = Math.max(0, boldDepth - 1);
+        else if (lower === '<i>') italicDepth++;
+        else if (lower === '</i>') italicDepth = Math.max(0, italicDepth - 1);
+        else if (lower.startsWith('<color=')) {
+            colorStack.push(normalizeRichColor(tag.slice(7, -1)));
+        } else if (lower === '</color>') {
+            if (colorStack.length > 1) colorStack.pop();
+        } else if (lower.startsWith('<size=')) {
+            const val = parseFloat(tag.slice(6, -1));
+            sizeStack.push(Number.isFinite(val) && val > 0 ? val / Math.max(1, baseFontSize) : 1);
+        } else if (lower === '</size>') {
+            if (sizeStack.length > 1) sizeStack.pop();
+        }
+        lastIndex = tagRe.lastIndex;
+    }
+    if (lastIndex < rawText.length) pushText(rawText.slice(lastIndex));
+    return lines;
+}
 
 /** 逐帧贴图序列预取：播放头之后提前请求的帧数（逐帧动画按需加载会掉帧）。 */
 const IMAGE_PREFETCH_AHEAD = 8;
@@ -496,7 +596,7 @@ const defaultDecorationConfig: DecorationConfig = {
     rotation: 0,
     rotationOffset: 0,
     scale: [100, 100],
-    parallax: [100, 100],
+    parallax: [0, 0],
     parallaxOffset: [0, 0],
     pivotOffset: [0, 0],
     depth: 0,
@@ -511,7 +611,7 @@ const defaultDecorationConfig: DecorationConfig = {
     blendMode: DecorationBlendMode.None,
     maskingType: MaskingType.None,
     maskingTarget: '',
-    imageSmoothing: false,
+    imageSmoothing: true,
 };
 
 // Throttled rendered-position probe (only for debugging specific tags).
@@ -523,7 +623,8 @@ class DecorationInstance {
     public mesh: Mesh | null = null;
     public sprite: Sprite | null = null;
     public objectGroup: Group | null = null;
-    public iconSprite: Sprite | null = null;
+    public iconSprite: Mesh | Sprite | null = null;
+    public ownedTextTexture: CanvasTexture | null = null;
     public startPos: Vector2 = new Vector2();
     public pivotPos: Vector2 = new Vector2();
     public currentPosition: Vector2 = new Vector2();
@@ -533,6 +634,7 @@ class DecorationInstance {
     public currentOpacity: number = 1;
     public currentParallax: Vector2 = new Vector2(1, 1);
     public currentParallaxOffset: Vector2 = new Vector2();
+    public currentPivotOffset: Vector2 = new Vector2();
     /** Base texture size in world units (texW/100, texH/100) for culling */
     public baseSizeX = 1;
     public baseSizeY = 1;
@@ -603,23 +705,50 @@ class DecorationInstance {
     public objColorPulseLength: number = 10;
     /** Object(Planet) 本体贴图（11 帧 sprite sheet），用于逐帧推进。 */
     public objPlanetTex: Texture | null = null;
+    public objIsRainbowPlanet = false;
+    public objPlanetAlpha = 1;
+    public objTrackAngle = 180;
+    public objTrackIconAngle: number | undefined = undefined;
+    public objGlowEnabled = false;
+    public objGlowColor: Color = new Color(1, 1, 1);
+    public objGlowAlpha = 1;
+    private _initSnapshot: {
+        colorHex: string;
+        colorAlpha: number;
+        opacityProp: number;
+        rotation: number;
+        scale: [number, number];
+        parallax: [number, number];
+        parallaxOffset: [number, number];
+        pivotOffset: [number, number];
+        image: string;
+        text: string;
+        maskingType: MaskingType;
+        useMaskingDepth: boolean;
+        maskingFrontDepth: number;
+        maskingBackDepth: number;
+        relativeTo: DecPlacementType;
+        objProps: Record<string, unknown>;
+    } | null = null;
 
     /** 颜色是否随时间变化（用到 pulse 相位的类型）。 */
     public get objColorAnimated(): boolean {
-        // trackColorPulse 对 Single/Stripes 等静止色型也有脉冲；只判断
-        // Glow/Blink/... 会漏掉这一整类（尤其 Object(Floor) 的实例化路径）。
+        // FloorDecorationColorType：Single、Glow、Blink、Switch、Rainbow、Volume（没有 Stripes / Pulse）。
         return this.objColorType === 'Glow' || this.objColorType === 'Blink'
             || this.objColorType === 'Switch' || this.objColorType === 'Rainbow'
-            || this.objColorType === 'Volume'
-            || (this.objColorPulse !== undefined && this.objColorPulse !== 'None');
+            || this.objColorType === 'Volume';
     }
     // 同深度平局的排名偏移（updateZRank 每帧按创建序分配）
     private _zRankOffset = 0;
+    private _creationRank = 0;
+    public _crossLayerProxy: Mesh | null = null;
     // currentOpacity = _opacityProp × _colorAlpha（ApplyColor 的语义）：
     // 是 `color.WithAlpha(color.a * opacity * num)`，两个因子各自可被 MoveDecorations
     // tween（opacity / color 的 alpha 通道），互不吞掉。分开存。
     private _opacityProp: number = 1;
     private _colorAlpha: number = 1;
+    private _floorOpacity: number = 1;
+    private _screenClampActive: boolean = false;
     // 时间轴采样缓存：避免每帧重复触发 image load 或相同值导致的 transform 重算
     public _manager: any = null;
     private _lastImage: string | null = null;
@@ -642,6 +771,8 @@ class DecorationInstance {
      * 就丢弃这次回调 —— 避免旧图糊到新装饰上（WebADOFAI 同款做法）。
      */
     public textureRequestId = 0;
+    /** 当前视觉是否停留在透明兜底占位上（供 preloadTextures 升级为真实贴图）。 */
+    public _usingTransparentPlaceholder = false;
 
     public get isStaticWorld(): boolean {
         return this._isStaticWorld;
@@ -682,6 +813,9 @@ class DecorationInstance {
         this.currentPosition.set(this.config.position[0], this.config.position[1]);
         this.currentParallax.set(this.config.parallax[0] / 100, this.config.parallax[1] / 100);
         this.currentParallaxOffset.set(this.config.parallaxOffset[0], this.config.parallaxOffset[1]);
+        this.currentPivotOffset.set(this.config.pivotOffset[0], this.config.pivotOffset[1]);
+        this._screenClampActive = this.config.relativeTo === DecPlacementType.Camera
+            || this.config.relativeTo === DecPlacementType.CameraAspect;
         this.originalVisible = this.config.visible;
         this.originalDepth = this.config.depth;
         this.refreshStaticWorld();
@@ -693,14 +827,64 @@ class DecorationInstance {
         this.recomputeOpacity();
     }
 
-    /** 由 opacity 属性值 × 颜色 alpha 合成最终不透明度（Object 走 trackOpacity，不调用）。 */
+    /** 由 opacity 属性值 × 颜色 alpha × stickToFloor 父砖透明度 合成最终不透明度。 */
     public recomputeOpacity(): void {
-        this.currentOpacity = this._opacityProp * this._colorAlpha;
+        this.currentOpacity = this._opacityProp * this._colorAlpha * this._floorOpacity;
     }
 
-    /** Object(Planet) 的 sprite sheet 逐帧推进（用 unscaledTime）。 */
+    /** Object(Planet) 的 sprite sheet 逐帧推进（用 unscaledTime），含 Rainbow 预设色相轮转。 */
     public tickPlanetFrame(): void {
-        if (this.objPlanetTex) applyPlanetFrame(this.objPlanetTex, performance.now() * 0.001);
+        const nowSec = performance.now() * 0.001;
+        if (this.objPlanetTex) applyPlanetFrame(this.objPlanetTex, nowSec);
+        if (this.objIsRainbowPlanet && this.objectGroup) {
+            const hue = (nowSec * 0.25) % 1;
+            const c = new Color().setHSL(hue, 1, 0.5);
+            const body = this.objectGroup.getObjectByName('planetBody') as Mesh | undefined;
+            if (body && body.material instanceof MeshBasicMaterial) {
+                body.material.color.copy(c);
+            }
+            this.planetTrail?.setColor?.(c);
+        }
+    }
+
+    public saveInitialSnapshot(): void {
+        const [colorHex, colorAlpha] = parseDecoColor(this.config.color);
+        this._initSnapshot = {
+            colorHex,
+            colorAlpha,
+            opacityProp: (this.config.opacity ?? 100) / 100,
+            rotation: this.config.rotation + this.config.rotationOffset,
+            scale: [this.config.scale[0] / 100, this.config.scale[1] / 100],
+            parallax: [this.config.parallax[0] / 100, this.config.parallax[1] / 100],
+            parallaxOffset: [this.config.parallaxOffset[0], this.config.parallaxOffset[1]],
+            pivotOffset: [this.config.pivotOffset[0], this.config.pivotOffset[1]],
+            image: this.config.decorationImage || '',
+            text: this.config.decText || '',
+            maskingType: this.config.maskingType,
+            useMaskingDepth: !!this.config.useMaskingDepth,
+            maskingFrontDepth: this.config.maskingFrontDepth ?? 0,
+            maskingBackDepth: this.config.maskingBackDepth ?? 0,
+            relativeTo: this.config.relativeTo,
+            objProps: {
+                planetColor: this.config.planetColor,
+                planetTailColor: this.config.planetTailColor,
+                trackColor: this.config.trackColor,
+                trackColor2: this.config.trackColor2,
+                trackOpacity: this.config.trackOpacity,
+                trackIcon: this.config.trackIcon,
+                trackStyle: this.config.trackStyle,
+                trackAngle: this.config.trackAngle,
+                trackColorType: this.config.trackColorType,
+                trackColorAnimDuration: this.config.trackColorAnimDuration,
+                trackIconAngle: this.config.trackIconAngle,
+                trackIconFlipped: this.config.trackIconFlipped,
+                trackRedSwirl: this.config.trackRedSwirl,
+                trackGraySetSpeedIcon: this.config.trackGraySetSpeedIcon,
+                trackGlowEnabled: this.config.trackGlowEnabled,
+                trackGlowColor: this.config.trackGlowColor,
+                trackIconOutlines: this.config.trackIconOutlines,
+            },
+        };
     }
 
     /** Re-evaluate the static-world fast path (call after relativeTo/parallax changes). */
@@ -727,10 +911,16 @@ class DecorationInstance {
         return [crop[0] / 100 * s, crop[1] / 100 * s];
     }
 
-    /** 图片可见内容中心相对轴心的最终偏移。 */
+    /** 图片可见内容中心相对轴心的最终偏移（本地世界单位）。 */
     public getEffectivePivotOffset(): [number, number] {
         const crop = this.getCropPivotOffsetLocal();
-        return [this.config.pivotOffset[0] + crop[0], this.config.pivotOffset[1] + crop[1]];
+        const isCam = this.config.relativeTo === DecPlacementType.Camera
+            || this.config.relativeTo === DecPlacementType.CameraAspect;
+        const camScale = isCam ? (this._manager?.cameraSizeScale ?? BASE_FRUSTUM_SIZE / 10) : 1;
+        return [
+            this.currentPivotOffset.x * camScale + crop[0],
+            this.currentPivotOffset.y * camScale + crop[1],
+        ];
     }
 
     public setupVisual(texture: Texture | null): void {
@@ -750,24 +940,33 @@ class DecorationInstance {
             && (image.width ?? 0) > 0;
         const noImage = !this.config.decorationImage;
         const transparentTex = (this._manager as any)?.textures?.transparent ?? null;
+        const isTransparent = !!transparentTex && texture === transparentTex;
+        this._usingTransparentPlaceholder = !noImage && (!texture || !mapReady || isTransparent);
         const safeMap = texture
             ? (mapReady ? texture : (noImage ? this._manager?.getPlaceholderTexture() : transparentTex) ?? null)
             : null;
         // Overlay / SoftLight 即使**没有贴图**也要走 backdrop pass（纯色滤镜，原版 uUseMap==0 分支）
-        const bdNoTex = (this._manager?.backdropBlendEnabled
-            && this.config.maskingType === MaskingType.None
-            && (this.config.depth ?? 0) < 0)
+        const depth = this.config.depth ?? 0;
+        const isBackgroundLayer = depth >= 0 && !this.config.syncFloorDepth;
+        const canBackdrop = isBackgroundLayer
+            ? !!this._manager?.backgroundBlendEnabled
+            : !!this._manager?.backdropBlendEnabled;
+        const bdNoTex = (!texture
+            && canBackdrop
+            && this.config.maskingType === MaskingType.None)
             ? backdropBlendModeOf(this.config.blendMode)
             : BackdropBlendMode.None;
         if (bdNoTex !== BackdropBlendMode.None) {
             // 缺贴图时区分两种情况：
             //   - 装饰**有** decorationImage 但没加载出来（没导入图片 / 加载失败）→ 用**全透明**兜底，
-            //     否则 1×1 白色占位会被 Overlay/SoftLight 铺成一整屏白，把轨道和背景全糊掉
-            //     （Rainy Gate 未加载图片时的"屏幕全白、只剩判定"就是这个）。
+            //     否则 1×1 白色占位会被 Overlay/SoftLight 铺成一整屏白，把轨道和背景全糊掉。
             //   - 装饰本来就没有图（纯色滤镜，官方 uUseMap==0 分支）→ 用白色占位，颜色才出得来。
-            const map = safeMap ?? (noImage ? this._manager?.getPlaceholderTexture() : transparentTex) ?? null;
+            const map = noImage ? (this._manager?.getPlaceholderTexture() ?? null) : (transparentTex ?? null);
             this.backdropMode = bdNoTex;
-            const mat = createBackdropBlendMaterial(map as Texture, bdNoTex);
+            const mat = createBackdropBlendMaterial(
+                map, bdNoTex,
+                this.config.tile?.[0] ?? 1, this.config.tile?.[1] ?? 1,
+            );
             (mat.uniforms.uColor.value as any).set(
                 this.currentColor.r, this.currentColor.g, this.currentColor.b, 1);
             mat.uniforms.uOpacity.value = this.currentOpacity;
@@ -777,15 +976,30 @@ class DecorationInstance {
             this.backdropMat = mat;
             this.mesh = mesh;
             this.visualGroup.add(mesh);
-            this._manager?.attachToBackdrop(this);
+            if (isBackgroundLayer) this._manager?.attachToBackground(this);
+            else this._manager?.attachToBackdrop(this);
             this.updateTransform();
             return;
         }
 
         if (!texture) {
-            // 无贴图（未导入/未提供）：全透明，不显示占位
+            // 无贴图（未导入/未提供）：全透明，不显示占位；若是 Mask 也保留 stencil 配置供后续换图/降级
             const g = new PlaneGeometry(1, 1);
             const m = new MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, side: DoubleSide, depthWrite: false });
+            if (this.config.maskingType === MaskingType.Mask) {
+                const bit = this.maskStencilBit();
+                m.colorWrite = false;
+                m.depthWrite = false;
+                m.opacity = 1;
+                m.alphaTest = 0.2;
+                if (bit > 0) {
+                    m.stencilWrite = true;
+                    m.stencilWriteMask = bit;
+                    m.stencilRef = bit;
+                    m.stencilFunc = AlwaysStencilFunc;
+                    m.stencilZPass = ReplaceStencilOp;
+                }
+            }
             this.mesh = new Mesh(g, m);
             this.visualGroup.add(this.mesh);
             this.baseSizeX = 1;
@@ -799,22 +1013,11 @@ class DecorationInstance {
             }
             // 用【原图】像素尺寸（sprite 原始尺寸）。texture.image 可能是被
             // TextureCompress 缩放过的版本，直接用它会把超限大图算小。
-            //
-            // **必须两个轴一起判定**：之前是 `origWidth || image.width` 与
-            // `origHeight || image.height` 各自独立回退 —— 一旦 origWidth 有值而
-            // origHeight 缺失/为 0，就会变成"宽取原图(2048)、高取缩放后位图(640)"，
-            // 装饰被压扁成"宽正常、高很矮"。只有**两个都有效**时才用原图尺寸，
-            // 否则统一退回位图自身的尺寸（自带正确长宽比）。
             const oW = Number((texture.userData as any)?.origWidth);
             const oH = Number((texture.userData as any)?.origHeight);
             const hasOrig = Number.isFinite(oW) && Number.isFinite(oH) && oW > 0 && oH > 0;
             const texW = hasOrig ? oW : (texture.image?.width || 100);
             const texH = hasOrig ? oH : (texture.image?.height || 100);
-            // 尺寸换算分两类：
-            //   - Tile/Global/Planet 等轨道系：按本地砖距换算（Long 1/1.5、Short 1/1），
-            //     保证图片相对轨道的比例与官方一致；
-            //   - Camera/CameraAspect：按相机视口换算（本地的 5.47/10），保证屏幕锚定的
-            //     装饰占屏比不变（否则标题/UI 类贴图会突然放大 1.219 倍）。
             const isCameraPlacement = this.config.relativeTo === DecPlacementType.Camera
                 || this.config.relativeTo === DecPlacementType.CameraAspect;
             const decoScale = isCameraPlacement
@@ -827,38 +1030,28 @@ class DecorationInstance {
             this.baseSizeX = (logicalW / 100) * decoScale;
             this.baseSizeY = (logicalH / 100) * decoScale;
 
-            // alpha 裁剪：UV 只采样内容区（texture.offset/repeat 或批次 uniform）→
-            // 四边形按裁剪比例缩小 + 按内容中心偏移，可见内容的**世界尺寸/位置保持不变**。
-            // baseSize 保持裁剪前的值给剔除用；drawSize 才是实际四边形尺寸。
             this.cropOffX = 0;
             this.cropOffY = 0;
             const alphaCrop = USE_ALPHA_CROP ? (texture.userData as any)?.alphaCrop : null;
             if (alphaCrop) {
-                // 偏移要用**裁剪前**的尺寸算
                 this.cropOffX = alphaCrop.offsetX * this.baseSizeX;
                 this.cropOffY = alphaCrop.offsetY * this.baseSizeY;
-                // 四边形 = 内容区尺寸（UV 同步缩到内容区 → 可见内容的世界尺寸不变）
                 this.baseSizeX *= alphaCrop.scaleX;
                 this.baseSizeY *= alphaCrop.scaleY;
             }
 
-            // Overlay / SoftLight：需要采样背景，单独一遍渲染（见 BackdropBlend）。
-            // 用普通 Mesh + 自定义 ShaderMaterial；world 变换仍由 three 常规管线处理。
-            // backdrop pass 是在主场景之后整层叠上去的，所以只处理**轨道之前**（depth < 0）
-            // 且无遮罩的装饰；背景层（depth ≥ 0）的仍走 Sprite 路径（退回 Normal 混合）。
-            const depth = this.config.depth ?? 0;
-            const isBackgroundLayer = depth >= 0;
-            const canBackdrop = isBackgroundLayer
-                ? !!this._manager?.backgroundBlendEnabled
-                : !!this._manager?.backdropBlendEnabled;
-            const bdMode = (canBackdrop
+            const bdMode = (!isTransparent
+                && canBackdrop
                 && this.config.maskingType === MaskingType.None)
                 ? backdropBlendModeOf(this.config.blendMode)
                 : BackdropBlendMode.None;
             if (bdMode !== BackdropBlendMode.None) {
                 this.backdropMode = bdMode;
-                const mat = createBackdropBlendMaterial(safeMap as Texture, bdMode);
-                // Color 只有 RGB；颜色 alpha 已经并进 currentOpacity（= opacityProp × colorAlpha）
+                const repX = alphaCrop ? alphaCrop.uvRepeatX : (this.config.tile?.[0] ?? 1);
+                const repY = alphaCrop ? alphaCrop.uvRepeatY : (this.config.tile?.[1] ?? 1);
+                const offX = alphaCrop ? alphaCrop.uvOffsetX : 0;
+                const offY = alphaCrop ? alphaCrop.uvOffsetY : 0;
+                const mat = createBackdropBlendMaterial(safeMap as Texture, bdMode, repX, repY, offX, offY);
                 (mat.uniforms.uColor.value as any).set(
                     this.currentColor.r, this.currentColor.g, this.currentColor.b, 1);
                 mat.uniforms.uOpacity.value = this.currentOpacity;
@@ -880,10 +1073,11 @@ class DecorationInstance {
                 return;
             }
 
-            // Instanced path for Image/Text (no masking). Mask decorations keep Sprite fallback.
-            // Batch by texture+blend+renderOrder(-depth) so layering matches the sprite path.
+            // Instanced path for Image/Text (no masking). Mask decorations keep Mesh fallback.
+            // Batch by texture+blend+renderOrder(-depth) so layering matches the mesh path.
             const canInstance = this.instRenderer
                 && mapReady
+                && !isTransparent
                 && !isBackgroundLayer
                 && this.config.maskingType === MaskingType.None
                 && isBatchableBlendMode(this.config.blendMode)
@@ -895,58 +1089,56 @@ class DecorationInstance {
                 this.instSlot = this.instRenderer!.alloc(
                     texture, blend as Blending, ro,
                     this.baseSizeX, this.baseSizeY,
-                    // alpha 裁剪/cropPivotOffset 的内容中心偏移直接加到 pivot
                     pivot[0] + this.cropOffX,
                     pivot[1] + this.cropOffY,
-                    // tile（平铺次数）→ 批次 uUvRepeat。官方把 `_Tile` 交给材质；
-                    // 不传就会把一张图拉满整个四边形（mountain 这类 tile=[10,1] 的会横向拉伸 10 倍）。
                     this.config.tile?.[0] ?? 1,
                     this.config.tile?.[1] ?? 1,
                 );
             } else {
-                // 用 **Mesh（world 空间四边形）**，不用 Sprite：Sprite 永远面向相机、
-                // 且**忽略父级/世界旋转** —— 装饰自身的 rotation、lockRotation、
-                // 以及相机旋转都会失效（与 WebADOFAI/原版观感不同）。
-                // 贴图还没解码完时使用透明/占位 map；真图就绪后由 loadDecoTexture
-                // 的完成回调重新 setupVisual。
+                const isMask = this.config.maskingType === MaskingType.Mask;
                 const mat = new MeshBasicMaterial({
-                    map: safeMap, color: 0xffffff, transparent: true, opacity: this.currentOpacity,
+                    map: safeMap, color: 0xffffff, transparent: true,
+                    opacity: isMask ? 1 : this.currentOpacity,
                     blending: blend as Blending, depthWrite: false, side: DoubleSide,
-                    // Silence THREE's MultiplyBlending premultipliedAlpha warning.
                     premultipliedAlpha: blend === MultiplyBlending,
                 });
-                // DecorationBlendMode → 固定管线可实现的部分（详见 applyDecoBlendMode）
                 applyDecoBlendMode(mat, this.config.blendMode);
-                // 官方遮罩（v15）只在"命中 mask"时才做 alpha 遮罩：
-                //   - 命中 → stencil 测试（Mask 写 ref、Inside 测 Equal、Outside 测 NotEqual）；
-                //   - 没命中 → 不做任何测试：Inside 由 maskVisibilityOk() 整块隐藏，
-                //     Outside 保持原样全显（相当于原图直通）。
-                const stencilRef = this.maskStencilRef();
-                if (this.config.maskingType === MaskingType.Mask) {
-                    // 官方 SetVisible：spriteRenderer.enabled = !isMask() && visible，
-                    // Mask 自身永远不可见，只通过 SpriteMask 写 stencil。之前 ref=0 的
-                    // mask 会落到普通绘制路径，把 mask 图本身显示出来（"不该显示的
-                    // 装饰出现了"）。这里无条件关闭颜色/深度写入，只有命中目标时才写 stencil。
+                if (isMask) {
+                    // 官方 Unity SpriteMask：只按贴图 alpha >= 0.2 写 stencil，忽略自身 opacity，永不写颜色
+                    const bit = this.maskStencilBit();
                     mat.colorWrite = false;
                     mat.depthWrite = false;
-                    if (stencilRef > 0) {
+                    mat.opacity = 1;
+                    mat.alphaTest = 0.2;
+                    if (bit > 0) {
                         mat.stencilWrite = true;
-                        mat.stencilRef = stencilRef;
+                        mat.stencilWriteMask = bit;
+                        mat.stencilRef = bit;
                         mat.stencilFunc = AlwaysStencilFunc;
                         mat.stencilZPass = ReplaceStencilOp;
                     } else {
                         mat.stencilWrite = false;
                     }
-                } else if (stencilRef > 0 && this.config.maskingType === MaskingType.VisibleInsideMask) {
-                    mat.stencilWrite = true;
-                    mat.stencilRef = stencilRef;
-                    mat.stencilFunc = EqualStencilFunc;
-                    mat.stencilZPass = KeepStencilOp;
-                } else if (stencilRef > 0 && this.config.maskingType === MaskingType.VisibleOutsideMask) {
-                    mat.stencilWrite = true;
-                    mat.stencilRef = stencilRef;
-                    mat.stencilFunc = NotEqualStencilFunc;
-                    mat.stencilZPass = KeepStencilOp;
+                } else if (this.config.maskingType === MaskingType.VisibleInsideMask) {
+                    const bits = this.maskStencilBits();
+                    if (bits > 0) {
+                        mat.stencilWrite = true;
+                        mat.stencilWriteMask = 0;
+                        mat.stencilRef = 0;
+                        mat.stencilFuncMask = bits;
+                        mat.stencilFunc = NotEqualStencilFunc;
+                        mat.stencilZPass = KeepStencilOp;
+                    }
+                } else if (this.config.maskingType === MaskingType.VisibleOutsideMask) {
+                    const bits = this.maskStencilBits();
+                    if (bits > 0) {
+                        mat.stencilWrite = true;
+                        mat.stencilWriteMask = 0;
+                        mat.stencilRef = 0;
+                        mat.stencilFuncMask = bits;
+                        mat.stencilFunc = EqualStencilFunc;
+                        mat.stencilZPass = KeepStencilOp;
+                    }
                 }
                 const mesh = new Mesh(new PlaneGeometry(1, 1), mat);
                 mesh.scale.set(this.baseSizeX, this.baseSizeY, 1);
@@ -967,6 +1159,11 @@ class DecorationInstance {
     }
 
     public clearVisual(): void {
+        this._usingTransparentPlaceholder = false;
+        if (this._crossLayerProxy) {
+            this._crossLayerProxy.removeFromParent();
+            this._crossLayerProxy = null;
+        }
         if (this.backdropMat) this._manager?.detachFromBackdrop(this);
         this.backdropMat = null;
         this.backdropMode = BackdropBlendMode.None;
@@ -975,14 +1172,31 @@ class DecorationInstance {
             this.instSlot = null;
         }
         if (this.mesh) { this.visualGroup.remove(this.mesh); this.mesh.geometry.dispose(); (this.mesh.material as Material).dispose(); this.mesh = null; }
+        if (this.ownedTextTexture) { this.ownedTextTexture.dispose(); this.ownedTextTexture = null; }
         if (this.sprite) { this.visualGroup.remove(this.sprite); (this.sprite.material as Material).dispose(); this.sprite = null; }
-        if (this.objectGroup) { this.visualGroup.remove(this.objectGroup); this.objectGroup = null; }
+        if (this.objectGroup) {
+            this.objectGroup.traverse((child) => {
+                const m = child as Mesh;
+                if (m.geometry) m.geometry.dispose();
+                const mat = (m as any).material as Material | Material[] | undefined;
+                if (Array.isArray(mat)) mat.forEach(x => x.dispose());
+                else mat?.dispose();
+            });
+            this.visualGroup.remove(this.objectGroup);
+            this.objectGroup = null;
+        }
         this.objTileMesh = null;
         this.objMask = null;
         this.objGeoKey = null;
         this.objTpl = null;
         this.objPlanetTex = null;
-        if (this.iconSprite) { (this.iconSprite.material as Material).dispose(); this.iconSprite = null; }
+        this.objIsRainbowPlanet = false;
+        if (this.iconSprite) {
+            this.iconSprite.removeFromParent();
+            if ((this.iconSprite as any).geometry) (this.iconSprite as any).geometry.dispose();
+            (this.iconSprite.material as Material).dispose();
+            this.iconSprite = null;
+        }
         if (this.particles) { this.particles.dispose(); this.particles = null; }
         this.disposePlanetTrail();
     }
@@ -1012,24 +1226,51 @@ class DecorationInstance {
      *   - 因此同一深度区间里的所有 mask 共用一个 ref，stencil 自然把它们取并集
      *     （等价官方把多个 mask 的 stencil bit 取 OR / 把多张 mask 合成一张 RT）。
      */
-    private maskStencilKey(): string {
-        if (this.config.maskingType === MaskingType.Mask) {
-            return maskRangeKey(this.config.maskingTarget || '', this.config);
+    private maskStencilBit(): number {
+        if (this.config.maskingType !== MaskingType.Mask) return 0;
+        const key = maskRangeKey('', this.config);
+        return this._manager?.stencilBitFor?.(key) ?? 0;
+    }
+
+    public applyStencilMaskTest(mat: Material): void {
+        if (this.config.maskingType === MaskingType.VisibleInsideMask) {
+            const bits = this.maskStencilBits();
+            if (bits > 0) {
+                mat.stencilWrite = true;
+                mat.stencilWriteMask = 0;
+                mat.stencilRef = 0;
+                mat.stencilFuncMask = bits;
+                mat.stencilFunc = NotEqualStencilFunc;
+                mat.stencilZPass = KeepStencilOp;
+            } else {
+                mat.stencilWrite = false;
+            }
+        } else if (this.config.maskingType === MaskingType.VisibleOutsideMask) {
+            const bits = this.maskStencilBits();
+            if (bits > 0) {
+                mat.stencilWrite = true;
+                mat.stencilWriteMask = 0;
+                mat.stencilRef = 0;
+                mat.stencilFuncMask = bits;
+                mat.stencilFunc = EqualStencilFunc;
+                mat.stencilZPass = KeepStencilOp;
+            } else {
+                mat.stencilWrite = false;
+            }
+        } else if (this.config.maskingType === MaskingType.None) {
+            mat.stencilWrite = false;
         }
-        return this._manager?.resolveMaskKeyFor?.(this) ?? '';
     }
 
-    /** 该装饰的 stencil ref（0 = 不参与遮罩 / 没有命中任何 mask）。 */
-    private maskStencilRef(): number {
+    private maskStencilBits(): number {
         if (this.config.maskingType === MaskingType.None) return 0;
-        const key = this.maskStencilKey();
-        if (!key) return 0;
-        return this._manager?.stencilRefFor?.(key) ?? 0;
+        if (this.config.maskingType === MaskingType.Mask) return this.maskStencilBit();
+        return this._manager?.resolveMaskBitsFor?.(this) ?? 0;
     }
 
-    /** 官方 activeSelf：mask 必须可见（visible 且 opacity > 0）才生效。 */
+    /** 官方 activeSelf：Mask 自身只看 visible，opacity == 0 仍继续写遮罩。 */
     public isMaskActive(): boolean {
-        return this.config.visible !== false && this.currentOpacity > 0.001;
+        return this.config.visible !== false;
     }
 
     /**
@@ -1040,19 +1281,20 @@ class DecorationInstance {
     private maskVisibilityOk(): boolean {
         if (!MASKING_OFFICIAL_PAIRING) return true;
         if (this.config.maskingType !== MaskingType.VisibleInsideMask) return true;
-        return this.maskStencilRef() > 0;
+        return this.maskStencilBits() > 0;
     }
 
     /**
      * 带遮罩分组的 renderOrder：
-     * 无遮罩 → 原样；有遮罩 → 叠加 `ref * 0.001`（把同一 ref 的遮罩/被遮罩装饰聚在一起，
-     * 对齐 WAD 的 `depth - 0.5 + ref*vx`），Mask 自身再低 0.0005 以保证先写入 stencil。
-     * 基础值仍用我们原有的层级（不整体换空间，避免动到已经对的层叠）。
+     * Mask 自身必须排在所有受其影响的目标之前（minTargetRO - 0.5），
+     * 被遮罩目标保留各自精确的 depth sortingOrder。
      */
     private maskedRenderOrder(roBase: number): number {
-        const ref = this.maskStencilRef();
-        if (ref <= 0) return roBase;
-        return roBase + ref * 0.001 - (this.config.maskingType === MaskingType.Mask ? 0.0005 : 0);
+        if (this.config.maskingType === MaskingType.Mask) {
+            const minTargetRO = this._manager?.minTargetROForMask?.(this) ?? roBase;
+            return Math.min(roBase, minTargetRO) - 0.5;
+        }
+        return roBase;
     }
 
     public depthZ(): [number, number] {
@@ -1065,35 +1307,27 @@ class DecorationInstance {
         // syncFloorDepth：继承父砖 sorting layer/order（复刻：贴父砖 z、归砖层 renderOrder）
         if (this._syncFloorZ !== null) return [this._syncFloorZ, 0];
         const d = this.config.depth;
-        // 官方 scrVisualDecoration.SetSortingOrder（410-418）：
-        //   `sortingLayerName = (depth >= 0) ? "Bg" : "Default"`，`sortingOrder = -depth`。
-        // 也就是 **depth >= 0（含 0）都在 Bg 层 = 轨道后面**，只有 depth < 0 才在轨道前面。
-        // 之前把 depth===0 当成"与轨道平齐"（z=0/renderOrder=0，和砖同平面）是错的：
-        // 大面积的 depth=0 装饰会盖在轨道上、挡视野。
-        if (d < 0) return [0.1 - d * 0.1, -d];
-        // Bg tier: strictly below the tiles' renderOrder 0, preserving -depth ordering.
+        // 相机 z=10、near=0.1、far=1000 → 可视 z ∈ (-990, +9.9)。
+        // 用严格单调有界曲线映射 z，确保 depth ∈ [-32768, 32767] 永不触发近/远裁剪。
+        if (d < 0) return [0.1 + 7.5 * ((-d) / ((-d) + 100)), -d];
         const tiles = this._manager?.levelData?.tiles;
         const n = Array.isArray(tiles) ? tiles.length : 0;
         const base = n > 0 ? -(n + 1) : -100000;
-        return [-0.09 - d * 0.1, base - d];
+        return [-0.09 - 400 * (d / (d + 1000)), base - d];
     }
 
-    /** Tie-break for decorations sharing the exact same base z (same depth value).
-     *  Called once per frame for every decoration in creation order; the k-th
-     *  decoration of a z-group gets k small upward steps so equal-depth overlaps
-     *  deterministically render later-creation-on-top (creation-order
-     *  stability), independent of batch allocation/migration order.
-     *  Step 2e-4 ≫ ortho depth resolution (~6e-5); capped spread 0.08 fits inside
-     *  each 0.1 depth step without crossing into the neighbouring band. */
+    /** 同深度平局的确定性排序：创建越晚越靠上（renderOrder 微调 + z 微调）。 */
     public updateZRank(counters: Map<number, number>): void {
         const [z] = this.depthZ();
         const rank = counters.get(z) ?? 0;
         counters.set(z, rank + 1);
-        const off = Math.min(rank, 400) * 2e-4;
+        this._creationRank = rank;
+        const off = Math.min(rank, 400) * 1e-5;
         if (off !== this._zRankOffset) {
             this._zRankOffset = off;
             this.container.position.z = z + off;
             if (this.instSlot) this.syncInstance();
+            else if (this.mesh) this.updateTransform();
         }
     }
 
@@ -1127,12 +1361,11 @@ class DecorationInstance {
 
     /** 编辑器修改 pivotOffset：同步视觉组和实例化 slot。 */
     public updatePivotOffset(px: number, py: number): void {
-        const crop = this.getCropPivotOffsetLocal();
-        const x = px + crop[0];
-        const y = py + crop[1];
+        this.currentPivotOffset.set(px, py);
+        const [x, y] = this.getEffectivePivotOffset();
         this.visualGroup.position.set(x, y, 0);
         if (this.instSlot && this.instRenderer) {
-            this.instRenderer.updatePivot(this.instSlot, x, y);
+            this.instRenderer.updatePivot(this.instSlot, x + this.cropOffX, y + this.cropOffY);
         }
     }
 
@@ -1167,7 +1400,8 @@ class DecorationInstance {
     public updateTransform(): void {
         this.container.rotation.z = this.currentRotation * Math.PI / 180;
         const [z, roBase] = this.depthZ();
-        const ro = this.maskedRenderOrder(roBase);
+        const roTie = Math.min(this._creationRank, 999) * 1e-4;
+        const ro = this.maskedRenderOrder(roBase) + (this.config.maskingType === MaskingType.Mask ? 0 : roTie);
         this.container.position.set(this.currentPosition.x, this.currentPosition.y, z + this._zRankOffset);
         if (this.instSlot) {
             this.syncInstance();
@@ -1180,16 +1414,25 @@ class DecorationInstance {
                     this.currentColor.r, this.currentColor.g, this.currentColor.b, 1);
                 this.backdropMat.uniforms.uOpacity.value = this.currentOpacity;
             } else {
-                (this.mesh.material as MeshBasicMaterial).color.copy(this.currentColor);
-                (this.mesh.material as MeshBasicMaterial).opacity = this.currentOpacity;
+                const mat = this.mesh.material as MeshBasicMaterial;
+                mat.color.copy(this.currentColor);
+                mat.opacity = this.config.maskingType === MaskingType.Mask ? 1 : this.currentOpacity;
             }
         }
         if (this.sprite) { this.sprite.renderOrder = ro; (this.sprite.material as SpriteMaterial).color.copy(this.currentColor); (this.sprite.material as SpriteMaterial).opacity = this.currentOpacity; }
+        if (this.objTileMesh) {
+            const tileMat = this.objTileMesh.material as MeshBasicMaterial;
+            const effOp = this.currentOpacity * this.objColorOpacity;
+            tileMat.opacity = effOp;
+            tileMat.transparent = effOp < 0.999;
+        }
         if (this.iconSprite) {
             // 实例化模式下轨道本身在批次里（renderOrder 0），图标必须排在它之后；
             // 其余情况沿用按深度派生的层级。深度缓冲负责它和砖块的遮挡关系。
             this.iconSprite.renderOrder = this.objTpl ? 1 : ro + 1;
-            (this.iconSprite.material as SpriteMaterial).opacity = this.currentOpacity;
+            const iconMat = this.iconSprite.material as MeshBasicMaterial | SpriteMaterial;
+            iconMat.opacity = this.currentOpacity * this.objColorOpacity;
+            iconMat.transparent = true;
         }
         // SetDepth：粒子 renderer 的 sortingOrder = -depth
         if (this.particles) this.particles.setRenderOrder(ro);
@@ -1200,22 +1443,55 @@ class DecorationInstance {
         // sortingOrder = -depth); otherwise they default to 0 and draw in the
         // tile tier instead of their depth layer.
         if (this.objectGroup) {
-            // Planet：本体 renderOrder 比拖尾高 1（拖尾 depthTest:false，否则会盖住球）。
-            const childOrder = (this.config.decorationType === DecorationType.Object
-                && this.config.objectType === 'Planet') ? ro + 1 : ro;
+            const isPlanet = this.config.decorationType === DecorationType.Object
+                && (this.config.objectType === 'Planet' || (this.config.objectType as any) === 1);
+            const isFloor = this.config.decorationType === DecorationType.Object
+                && (!this.config.objectType || this.config.objectType === 'Floor' || (this.config.objectType as any) === 0);
             for (const child of this.objectGroup.children) {
-                (child as Mesh).renderOrder = childOrder;
+                if (isPlanet) {
+                    (child as Mesh).renderOrder = child.name === 'planetGlow' ? ro : ro + 1;
+                    if (child.name === 'planetBody' && (child as Mesh).material instanceof MeshBasicMaterial) {
+                        const m = (child as Mesh).material as MeshBasicMaterial;
+                        m.opacity = this.objPlanetAlpha;
+                        m.transparent = true;
+                    }
+                } else if (isFloor) {
+                    if (child.name === 'floorGlow') {
+                        (child as Mesh).renderOrder = ro - 0.1;
+                        if ((child as Mesh).material instanceof MeshBasicMaterial) {
+                            const m = (child as Mesh).material as MeshBasicMaterial;
+                            m.opacity = this.objGlowAlpha * 0.8 * this.currentOpacity * this.objColorOpacity;
+                            m.transparent = true;
+                        }
+                    } else if (child !== this.iconSprite) {
+                        (child as Mesh).renderOrder = ro;
+                    }
+                } else {
+                    (child as Mesh).renderOrder = ro;
+                }
             }
         }
     }
 
-    public updatePosition(camPos: Vector3, camRot: number, camZoom: number, tilePositions?: Map<number, { x: number; y: number; z: number; sx: number; sy: number; rotation: number }>, adoZoom?: number, runtime?: DecorationRuntimeContext): void {
+    public updatePosition(camPos: Vector3, camRot: number, camZoom: number, tilePositions?: Map<number, { x: number; y: number; z: number; sx: number; sy: number; rotation: number; opacity: number }>, adoZoom?: number, runtime?: DecorationRuntimeContext): void {
         // syncFloorDepth：继承父砖当前层级 z（SetDepth 用 parentFloor.sortingOrder）。
         if (this.config.syncFloorDepth && runtime?.tileLayerZ && this.config.floor !== undefined) {
             const tz = runtime.tileLayerZ[this.config.floor];
             this._syncFloorZ = (typeof tz === 'number' && isFinite(tz)) ? tz + 1e-4 : null;
         } else {
             this._syncFloorZ = null;
+        }
+        const tp = this.config.stickToFloor && tilePositions?.has(this.config.floor ?? -1)
+            ? tilePositions!.get(this.config.floor ?? -1)!
+            : null;
+        if (this.config.stickToFloor && tp && tp.opacity !== this._floorOpacity) {
+            this._floorOpacity = tp.opacity;
+            if (this.config.decorationType === DecorationType.Object) {
+                this.currentOpacity = this._opacityProp * this._floorOpacity;
+            } else {
+                this.recomputeOpacity();
+            }
+            this.updateTransform();
         }
         if (this._isStaticWorld) {
             // Parallax=0 → world-fixed: no camera displacement
@@ -1225,12 +1501,8 @@ class DecorationInstance {
             this.container.position.y = this.currentPosition.y;
             let camScaleMul = 1;
             camScaleMul *= this.config.scaleMultiplier;
-            let floorScaleX = 1, floorScaleY = 1;
-            if (this.config.stickToFloor && tilePositions?.has(this.config.floor ?? -1)) {
-                const ts = tilePositions!.get(this.config.floor ?? -1)!;
-                floorScaleX = ts.sx;
-                floorScaleY = ts.sy;
-            }
+            const floorScaleX = tp ? tp.sx : 1;
+            const floorScaleY = tp ? tp.sy : 1;
             this._scaleMul = camScaleMul * floorScaleX;
             this._scaleMulY = camScaleMul * floorScaleY;
             this.container.scale.set(this.currentScale.x * this._scaleMul, this.currentScale.y * this._scaleMulY, 1);
@@ -1253,12 +1525,8 @@ class DecorationInstance {
             camScaleMul = adoZoom / (settingsZoom * wheel);
         }
         camScaleMul *= this.config.scaleMultiplier;
-        let floorScaleX = 1, floorScaleY = 1;
-        if (this.config.stickToFloor && tilePositions?.has(this.config.floor ?? -1)) {
-            const ts = tilePositions!.get(this.config.floor ?? -1)!;
-            floorScaleX = ts.sx;
-            floorScaleY = ts.sy;
-        }
+        const floorScaleX = tp ? tp.sx : 1;
+        const floorScaleY = tp ? tp.sy : 1;
         // SetScale: pivotTrans.localScale = scale × camScaleMultiplier × (stickToFloor ?
         // parentFloor.transform.localScale : 1)，逐轴相乘（非等比缩放的砖不能压成标量）。
         this._scaleMul = camScaleMul * floorScaleX;
@@ -1286,15 +1554,15 @@ class DecorationInstance {
         const aspect = runtime && runtime.viewportHeight > 0
             ? runtime.viewportWidth / runtime.viewportHeight
             : 16 / 9;
-        const tp = this.config.stickToFloor && tilePositions?.has(this.config.floor ?? -1)
-            ? tilePositions!.get(this.config.floor ?? -1)!
-            : null;
+        const effectivePlacement = ((ct === DecPlacementType.Camera || ct === DecPlacementType.CameraAspect) && !this._screenClampActive)
+            ? DecPlacementType.Global
+            : ct;
         // 纯数据摆放公式（对应 ADOUAC DecorationPose）。Three 的 visualGroup
         // 继续负责 pivotOffset，所以这里拿到的是 container 的位置/旋转/缩放。
         const pose = evaluateDecorationPose({
-            placement: ct,
+            placement: effectivePlacement,
             position: { x: this.currentPosition.x, y: this.currentPosition.y },
-            pivotOffset: { x: this.config.pivotOffset[0], y: this.config.pivotOffset[1] },
+            pivotOffset: { x: this.currentPivotOffset.x, y: this.currentPivotOffset.y },
             rotation: this.currentRotation,
             scale: { x: this.currentScale.x, y: this.currentScale.y },
             parallax: { x: this.currentParallax.x, y: this.currentParallax.y },
@@ -1326,11 +1594,15 @@ class DecorationInstance {
         if (this.instSlot) this.syncInstance();
     }
 
+    public get isEffectiveVisible(): boolean {
+        return this._instVisible;
+    }
+
     public setCulledVisible(vis: boolean): void {
         this._culledVisible = vis;
-        // 官方遮罩显隐：VisibleInsideMask 没有命中任何 mask 时整块不可见
-        // （ApplyAlphaMaskToRT 在 list.Count==0 时 rt.Clear()）；Outside 则保持可见。
-        const effective = vis && (this.config.visible !== false) && this.currentOpacity > 0.001
+        // 官方遮罩显隐：Mask 不受 opacity=0 影响；VisibleInsideMask 没有命中任何 mask 时整块不可见
+        const isMask = this.config.maskingType === MaskingType.Mask;
+        const effective = vis && (this.config.visible !== false) && (isMask || this.currentOpacity > 0.001)
             && this.maskVisibilityOk();
         if (this._instVisible !== effective) {
             this._instVisible = effective;
@@ -1454,32 +1726,44 @@ class DecorationInstance {
         const sampleAny = (prop: string): number | undefined => has(prop) ? tm.sample(kv, prop, now) : undefined;
         const sampleAnyDiscrete = (prop: string): string | boolean | number | undefined => has(prop) ? tm.sampleDiscrete(kv, prop, now) : undefined;
 
-        // 数值动画属性
+        const snap = this._initSnapshot;
+
+        // 数值动画属性（早于首关键帧返回 undefined 时恢复初始值，保证回拉时间轴不残留）
         const px = sampleAny('positionX');
-        if (px !== undefined) { this.currentPosition.x = px; this.pivotPos.x = px; dirty = true; }
+        const targetPx = px !== undefined ? px : (has('positionX') ? this.startPos.x : undefined);
+        if (targetPx !== undefined && targetPx !== this.currentPosition.x) {
+            this.currentPosition.x = targetPx; this.pivotPos.x = targetPx; dirty = true;
+        }
         const py = sampleAny('positionY');
-        if (py !== undefined) { this.currentPosition.y = py; this.pivotPos.y = py; dirty = true; }
+        const targetPy = py !== undefined ? py : (has('positionY') ? this.startPos.y : undefined);
+        if (targetPy !== undefined && targetPy !== this.currentPosition.y) {
+            this.currentPosition.y = targetPy; this.pivotPos.y = targetPy; dirty = true;
+        }
         const rot = sampleAny('rotation');
-        if (rot !== undefined) { this.currentRotation = this.config.rotation + rot; dirty = true; }
+        const targetRot = rot !== undefined ? (this.config.rotation + rot) : (has('rotation') && snap ? snap.rotation : undefined);
+        if (targetRot !== undefined && targetRot !== this.currentRotation) {
+            this.currentRotation = targetRot; dirty = true;
+        }
         const sx = sampleAny('scaleX');
         const sy = sampleAny('scaleY');
         if (this.config.decorationType === DecorationType.Particle) {
-            // SetScale：粒子 scale 只改 shape.scale（发射区域），
-            // transform 不缩放。原来这里直接 skip，导致 MoveDecorations 缩放粒子无效。
             if ((sx !== undefined || sy !== undefined) && this.particles) {
                 this.particles.setShapeScale(sx, sy);
+            } else if ((has('scaleX') || has('scaleY')) && this.particles && snap) {
+                this.particles.setShapeScale(sx ?? snap.scale[0], sy ?? snap.scale[1]);
             }
         } else {
-            if (sx !== undefined) { this.currentScale.x = sx; dirty = true; }
-            if (sy !== undefined) { this.currentScale.y = sy; dirty = true; }
+            const targetSX = sx !== undefined ? sx : (has('scaleX') && snap ? snap.scale[0] : undefined);
+            const targetSY = sy !== undefined ? sy : (has('scaleY') && snap ? snap.scale[1] : undefined);
+            if (targetSX !== undefined && targetSX !== this.currentScale.x) { this.currentScale.x = targetSX; dirty = true; }
+            if (targetSY !== undefined && targetSY !== this.currentScale.y) { this.currentScale.y = targetSY; dirty = true; }
         }
         const op = sampleAny('opacity');
-        if (op !== undefined) {
+        const targetOp = op !== undefined ? op : (has('opacity') && snap ? snap.opacityProp : undefined);
+        if (targetOp !== undefined && targetOp !== this._opacityProp) {
             const wasMaskActive = this.config.maskingType === MaskingType.Mask ? this.isMaskActive() : false;
-            this._opacityProp = op;
-            // Object 的最终 alpha 走 trackOpacity/planetColor（GetAlpha），
-            // Image/Text/Particle 才用 color.a × opacity 合成。
-            if (this.config.decorationType === DecorationType.Object) this.currentOpacity = op;
+            this._opacityProp = targetOp;
+            if (this.config.decorationType === DecorationType.Object) this.currentOpacity = targetOp * this._floorOpacity;
             else this.recomputeOpacity();
             if (this.config.maskingType === MaskingType.Mask && wasMaskActive !== this.isMaskActive()) {
                 this._manager.notifyMaskStateChanged();
@@ -1487,74 +1771,128 @@ class DecorationInstance {
             dirty = true;
         }
         const parX = sampleAny('parallaxX');
-        if (parX !== undefined) { this.currentParallax.x = parX; dirty = true; }
         const parY = sampleAny('parallaxY');
-        if (parY !== undefined) { this.currentParallax.y = parY; dirty = true; }
+        const targetParX = parX !== undefined ? parX : (has('parallaxX') && snap ? snap.parallax[0] : undefined);
+        const targetParY = parY !== undefined ? parY : (has('parallaxY') && snap ? snap.parallax[1] : undefined);
+        let parChanged = false;
+        if (targetParX !== undefined && targetParX !== this.currentParallax.x) { this.currentParallax.x = targetParX; dirty = true; parChanged = true; }
+        if (targetParY !== undefined && targetParY !== this.currentParallax.y) { this.currentParallax.y = targetParY; dirty = true; parChanged = true; }
         const pox = sampleAny('parallaxOffsetX');
-        if (pox !== undefined) { this.currentParallaxOffset.x = pox; dirty = true; }
         const poy = sampleAny('parallaxOffsetY');
-        if (poy !== undefined) { this.currentParallaxOffset.y = poy; dirty = true; }
-        // 运行期 parallax/parallaxOffset 变化可能改变静态/动态归类（每帧重算）。
-        if (parX !== undefined || parY !== undefined || pox !== undefined || poy !== undefined) {
+        const targetPOX = pox !== undefined ? pox : (has('parallaxOffsetX') && snap ? snap.parallaxOffset[0] : undefined);
+        const targetPOY = poy !== undefined ? poy : (has('parallaxOffsetY') && snap ? snap.parallaxOffset[1] : undefined);
+        if (targetPOX !== undefined && targetPOX !== this.currentParallaxOffset.x) { this.currentParallaxOffset.x = targetPOX; dirty = true; parChanged = true; }
+        if (targetPOY !== undefined && targetPOY !== this.currentParallaxOffset.y) { this.currentParallaxOffset.y = targetPOY; dirty = true; parChanged = true; }
+        if (parChanged) {
             const wasStatic = this._isStaticWorld;
             this.refreshStaticWorld();
             if (wasStatic !== this._isStaticWorld) this._manager?.reclassify(this);
         }
 
-        // color (RGB) + alpha 通道（tween 的是整个 Color，含 a）
+        // color (RGB，timeLine 存的是 sRGB 0..1 → 必须用 SRGBColorSpace 写入线性 Color，防止二次 Gamma)
         const cr = sampleAny('colorR');
         const cg = sampleAny('colorG');
         const cb = sampleAny('colorB');
-        if (cr !== undefined) { this.currentColor.r = cr; dirty = true; }
-        if (cg !== undefined) { this.currentColor.g = cg; dirty = true; }
-        if (cb !== undefined) { this.currentColor.b = cb; dirty = true; }
+        if (cr !== undefined || cg !== undefined || cb !== undefined) {
+            const tmp = { r: 1, g: 1, b: 1 };
+            this.currentColor.getRGB(tmp as any, SRGBColorSpace);
+            const nr = cr !== undefined ? cr : tmp.r;
+            const ng = cg !== undefined ? cg : tmp.g;
+            const nb = cb !== undefined ? cb : tmp.b;
+            if (nr !== tmp.r || ng !== tmp.g || nb !== tmp.b) {
+                this.currentColor.setRGB(nr, ng, nb, SRGBColorSpace);
+                dirty = true;
+            }
+        } else if ((has('colorR') || has('colorG') || has('colorB')) && snap) {
+            const [ir, ig, ib] = hexToRGB01(snap.colorHex);
+            const tmp = { r: 1, g: 1, b: 1 };
+            this.currentColor.getRGB(tmp as any, SRGBColorSpace);
+            if (Math.abs(tmp.r - ir) > 1e-4 || Math.abs(tmp.g - ig) > 1e-4 || Math.abs(tmp.b - ib) > 1e-4) {
+                this.currentColor.setRGB(ir, ig, ib, SRGBColorSpace);
+                dirty = true;
+            }
+        }
         const ca = sampleAny('colorA');
-        if (ca !== undefined) {
-            this._colorAlpha = ca;
+        const targetCA = ca !== undefined ? ca : (has('colorA') && snap ? snap.colorAlpha : undefined);
+        if (targetCA !== undefined && targetCA !== this._colorAlpha) {
+            this._colorAlpha = targetCA;
             if (this.config.decorationType !== DecorationType.Object) this.recomputeOpacity();
             dirty = true;
         }
 
-        // pivot offset（视觉支点，决定 visualGroup 的偏移）
+        // pivot offset（视觉支点，决定 visualGroup 的偏移；同时更新 currentPivotOffset 供 Camera/剔除使用）
         const pvx = sampleAny('pivotOffsetX');
         const pvy = sampleAny('pivotOffsetY');
-        if (pvx !== undefined) { this.visualGroup.position.x = pvx; dirty = true; }
-        if (pvy !== undefined) { this.visualGroup.position.y = pvy; dirty = true; }
-        if ((pvx !== undefined || pvy !== undefined) && this.instSlot && this.instRenderer) {
-            this.instRenderer.updatePivot(this.instSlot, this.visualGroup.position.x, this.visualGroup.position.y);
+        const targetPVX = pvx !== undefined ? pvx : (has('pivotOffsetX') && snap ? snap.pivotOffset[0] : undefined);
+        const targetPVY = pvy !== undefined ? pvy : (has('pivotOffsetY') && snap ? snap.pivotOffset[1] : undefined);
+        if ((targetPVX !== undefined && targetPVX !== this.currentPivotOffset.x)
+            || (targetPVY !== undefined && targetPVY !== this.currentPivotOffset.y)) {
+            if (targetPVX !== undefined) this.currentPivotOffset.x = targetPVX;
+            if (targetPVY !== undefined) this.currentPivotOffset.y = targetPVY;
+            const [effX, effY] = this.getEffectivePivotOffset();
+            this.visualGroup.position.set(effX, effY, 0);
+            if (this.instSlot && this.instRenderer) {
+                this.instRenderer.updatePivot(this.instSlot, effX + this.cropOffX, effY + this.cropOffY);
+            }
+            dirty = true;
         }
 
         // 离散即时属性
-        const img = sampleAnyDiscrete('image');
-        if (typeof img === 'string' && img !== this._lastImage) {
-            this._lastImage = img;
-            this.config.decorationImage = img;
+        const imgRaw = sampleAnyDiscrete('image');
+        const targetImg = imgRaw !== undefined ? String(imgRaw) : (has('image') && snap ? snap.image : undefined);
+        if (typeof targetImg === 'string' && targetImg !== (this._lastImage ?? this.config.decorationImage)) {
+            this._lastImage = targetImg;
+            this.config.decorationImage = targetImg;
             if (this._manager && (this.config.decorationType === DecorationType.Image
                 || this.config.decorationType === DecorationType.Particle
                 || this.config.decorationType === DecorationType.Text)) {
-                this._manager.applyImageTo(this, img);
+                this._manager.applyImageTo(this, targetImg);
             }
         }
         // 逐帧贴图序列：提前把后面几帧的贴图预热，避免按需加载导致掉帧
         if (has('image') && this._manager) this._manager.prefetchImageSequence(this, now);
-        const dpt = sampleAnyDiscrete('depth');
-        if (typeof dpt === 'number' && dpt !== this.config.depth) {
-            this.config.depth = dpt;
+        const dptRaw = sampleAnyDiscrete('depth');
+        const targetDpt = typeof dptRaw === 'number' ? dptRaw : (has('depth') ? this.originalDepth : undefined);
+        if (typeof targetDpt === 'number' && targetDpt !== this.config.depth) {
+            const wasBg = this._manager?.isBackgroundDeco?.(this) ?? ((this.config.depth ?? 0) >= 0);
+            const wasFgBackdrop = !!this.backdropMat && !wasBg;
+            this.config.depth = targetDpt;
+            const isBg = this._manager?.isBackgroundDeco?.(this) ?? (targetDpt >= 0);
             if (this.config.maskingType !== MaskingType.None) this._manager.notifyMaskStateChanged();
+            // 若跨越了 depth=0 边界且当前使用实例化批次或 BackdropBlend，必须重建视觉并切换所属场景/批次
+            if ((wasBg !== isBg && (this.isInstanced || this.backdropMat)) || (wasFgBackdrop && isBg)) {
+                this._manager?.detachFromBackdrop(this);
+                if (this.config.decorationType === DecorationType.Text) {
+                    this._manager?.applyTextTo(this, this.config.decText ?? '');
+                } else if (this.config.decorationType === DecorationType.Image) {
+                    const fn = this.config.decorationImage;
+                    const tex = fn ? this._manager?.textures?.get(this._manager.decoTextureKey(this, fn)) : null;
+                    if (tex) this._manager.configureTextureRepeat(tex, this);
+                    this.setupVisual(tex ?? null);
+                }
+            }
             this._manager.syncDecorationParent(this);
             dirty = true;
         }
-        // SetPlacementType (MoveDecorations: movementTypeUsed &&
-        // movementType != LastPosition → dec.SetPlacementType(movementType)): a
-        // MoveDecorations event re-parents the decoration mid-level. startPos is
-        // re-derived from the SOURCE event's position interpreted in the NEW frame,
-        // and the RENDER branch follows: SetPlacementType changes placementType, and
-        // the position/pivot tweens call SetPosition → UpdateScreenClamp, which flips
-        // parallax.clampToScreen for Camera/CameraAspect. So the screen- vs
-        // world-anchored branch MUST switch with the event.
-        const plc = sampleAnyDiscrete('placement');
-        if (typeof plc === 'string' && this._manager) {
-            const np = this._manager.parsePlacement(plc);
+        const plcRaw = sampleAnyDiscrete('placement');
+        if (plcRaw === undefined && has('placement') && this._placementChanged && this._manager) {
+            this.config.relativeTo = this._originalRelativeTo;
+            this.startPos.copy(this._originalStartPos);
+            this._followOverride = null;
+            this._currentPlacement = null;
+            this._placementChanged = false;
+            this._screenClampActive = this.config.relativeTo === DecPlacementType.Camera
+                || this.config.relativeTo === DecPlacementType.CameraAspect;
+            const [effX, effY] = this.getEffectivePivotOffset();
+            this.visualGroup.position.set(effX, effY, 0);
+            if (this.instSlot && this.instRenderer) {
+                this.instRenderer.updatePivot(this.instSlot, effX + this.cropOffX, effY + this.cropOffY);
+            }
+            this.refreshStaticWorld();
+            this._manager.reclassify(this);
+            dirty = true;
+        } else if (typeof plcRaw === 'string' && this._manager) {
+            const np = this._manager.parsePlacement(plcRaw);
             const cur = this._currentPlacement ?? this.config.relativeTo;
             if (np !== cur || this._followOverride !== null) {
                 if (!this._placementChanged) {
@@ -1578,8 +1916,16 @@ class DecorationInstance {
                         rawPos, np, this.config.anchorFloor ?? this.config.floor, liveTile));
                 }
                 this._currentPlacement = np;
-                // 同步参考系 → refreshStaticWorld/updatePosition 的渲染分支随之变化
-                if (this.config.relativeTo !== np) this.config.relativeTo = np;
+                if (this.config.relativeTo !== np) {
+                    this.config.relativeTo = np;
+                    this._screenClampActive = false;
+                    // 参考系切换后 pivotOffset 的本地缩放可能改变（Camera ↔ World）
+                    const [effX, effY] = this.getEffectivePivotOffset();
+                    this.visualGroup.position.set(effX, effY, 0);
+                    if (this.instSlot && this.instRenderer) {
+                        this.instRenderer.updatePivot(this.instSlot, effX + this.cropOffX, effY + this.cropOffY);
+                    }
+                }
                 this._followOverride = (np === DecPlacementType.RedPlanet
                     || np === DecPlacementType.BluePlanet
                     || np === DecPlacementType.GreenPlanet) ? np : null;
@@ -1588,87 +1934,202 @@ class DecorationInstance {
                 dirty = true;
             }
         }
-        const vis = sampleAnyDiscrete('visible');
-        if (typeof vis === 'boolean' && vis !== this.config.visible) {
+        // 官方 SetPosition/SetParallax 才会触发 UpdateScreenClamp（SetPlacementType 自身不触发）
+        if ((this.config.relativeTo === DecPlacementType.Camera || this.config.relativeTo === DecPlacementType.CameraAspect)
+            && !this._screenClampActive
+            && (px !== undefined || py !== undefined || pvx !== undefined || pvy !== undefined || parX !== undefined || parY !== undefined)) {
+            this._screenClampActive = true;
+            dirty = true;
+        }
+        const visRaw = sampleAnyDiscrete('visible');
+        const targetVis = typeof visRaw === 'boolean' ? visRaw : (has('visible') ? this.originalVisible : undefined);
+        if (typeof targetVis === 'boolean' && targetVis !== this.config.visible) {
             const wasMaskActive = this.isMaskActive();
-            this.config.visible = vis;
-            // 重新合成可见性（culling && user-visible）
+            this.config.visible = targetVis;
             this.setCulledVisible(this._culledVisible);
             if (this.config.maskingType === MaskingType.Mask && wasMaskActive !== this.isMaskActive()) {
                 this._manager.notifyMaskStateChanged();
             }
             if (this.particles) {
-                // 可见性切换不负责启动粒子；autoPlay:false 的粒子不能被这里误启动。
-                this.particles.setVisible(vis);
+                this.particles.setVisible(targetVis);
             }
         }
-        // 遮罩：MoveDecorations 可改 maskingType / useMaskingDepth /
-        // maskingFrontDepth / maskingBackDepth（maskingTarget 的 Decode 从未赋值 → 死字段）。
-        const mT = sampleAnyDiscrete('maskingType');
-        const mUd = sampleAnyDiscrete('useMaskingDepth');
-        const mFd = sampleAnyDiscrete('maskingFrontDepth');
-        const mBd = sampleAnyDiscrete('maskingBackDepth');
+        const mTRaw = sampleAnyDiscrete('maskingType');
+        const mUdRaw = sampleAnyDiscrete('useMaskingDepth');
+        const mFdRaw = sampleAnyDiscrete('maskingFrontDepth');
+        const mBdRaw = sampleAnyDiscrete('maskingBackDepth');
+        const mT = typeof mTRaw === 'string' ? mTRaw : (has('maskingType') && snap ? snap.maskingType : undefined);
+        const mUd = typeof mUdRaw === 'boolean' ? mUdRaw : (has('useMaskingDepth') && snap ? snap.useMaskingDepth : undefined);
+        const mFd = typeof mFdRaw === 'number' ? mFdRaw : (has('maskingFrontDepth') && snap ? snap.maskingFrontDepth : undefined);
+        const mBd = typeof mBdRaw === 'number' ? mBdRaw : (has('maskingBackDepth') && snap ? snap.maskingBackDepth : undefined);
         let maskDirty = false;
-        if (typeof mT === 'string' && mT !== this.config.maskingType) { this.config.maskingType = mT as MaskingType; maskDirty = true; }
-        if (typeof mUd === 'boolean' && mUd !== this.config.useMaskingDepth) { this.config.useMaskingDepth = mUd; maskDirty = true; }
-        if (typeof mFd === 'number' && mFd !== this.config.maskingFrontDepth) { this.config.maskingFrontDepth = mFd; maskDirty = true; }
-        if (typeof mBd === 'number' && mBd !== this.config.maskingBackDepth) { this.config.maskingBackDepth = mBd; maskDirty = true; }
+        if (mT !== undefined && mT !== this.config.maskingType) { this.config.maskingType = mT as MaskingType; maskDirty = true; }
+        if (mUd !== undefined && mUd !== this.config.useMaskingDepth) { this.config.useMaskingDepth = mUd; maskDirty = true; }
+        if (mFd !== undefined && mFd !== this.config.maskingFrontDepth) { this.config.maskingFrontDepth = mFd; maskDirty = true; }
+        if (mBd !== undefined && mBd !== this.config.maskingBackDepth) { this.config.maskingBackDepth = mBd; maskDirty = true; }
         if (maskDirty && this._manager) {
             this._manager.markMaskRegistryDirty();
             this._manager.markMaskTargetsDirty();
             this._manager.applyMaskTo(this);
         }
 
-        // SetText / SetObject 离散属性
-        const txt = sampleAnyDiscrete('text');
-        if (typeof txt === 'string' && txt !== this._lastText) {
-            this._lastText = txt;
+        // SetText
+        const txtRaw = sampleAnyDiscrete('text');
+        const targetTxt = typeof txtRaw === 'string' ? txtRaw : (has('text') && snap ? snap.text : undefined);
+        if (typeof targetTxt === 'string' && targetTxt !== (this._lastText ?? this.config.decText)) {
+            this._lastText = targetTxt;
             if (this._manager && this.config.decorationType === DecorationType.Text) {
-                this._manager.applyTextTo(this, txt);
+                this._manager.applyTextTo(this, targetTxt);
             }
         }
-        // SetObject 颜色组：tween 的 6 条 RGB 通道 → 逐帧重算 Object(Floor) 顶点色
+        // SetObject 颜色组：tween 的 RGBA 通道 → 逐帧重算 Object(Floor) 顶点色
         const tcR = sampleAny('trackColorR');
         const tcG = sampleAny('trackColorG');
         const tcB = sampleAny('trackColorB');
+        const tcA = sampleAny('trackColorA');
         const tc2R = sampleAny('trackColor2R');
         const tc2G = sampleAny('trackColor2G');
         const tc2B = sampleAny('trackColor2B');
-        if (tcR !== undefined || tcG !== undefined || tcB !== undefined
-            || tc2R !== undefined || tc2G !== undefined || tc2B !== undefined) {
-            if (tcR !== undefined) this.objColor1.r = tcR;
-            if (tcG !== undefined) this.objColor1.g = tcG;
-            if (tcB !== undefined) this.objColor1.b = tcB;
-            if (tc2R !== undefined) this.objColor2.r = tc2R;
-            if (tc2G !== undefined) this.objColor2.g = tc2G;
-            if (tc2B !== undefined) this.objColor2.b = tc2B;
-            // 同步 config，供后续 SetObject 重建时保持当前色
-            this.config.trackColor = '#' + this.objColor1.getHexString();
-            this.config.trackColor2 = '#' + this.objColor2.getHexString();
+        const tc2A = sampleAny('trackColor2A');
+        if (tcR !== undefined || tcG !== undefined || tcB !== undefined || tcA !== undefined
+            || tc2R !== undefined || tc2G !== undefined || tc2B !== undefined || tc2A !== undefined) {
+            if (tcR !== undefined || tcG !== undefined || tcB !== undefined) {
+                const tmp1 = { r: 1, g: 1, b: 1 };
+                this.objColor1.getRGB(tmp1 as any, SRGBColorSpace);
+                this.objColor1.setRGB(
+                    tcR !== undefined ? tcR : tmp1.r,
+                    tcG !== undefined ? tcG : tmp1.g,
+                    tcB !== undefined ? tcB : tmp1.b,
+                    SRGBColorSpace,
+                );
+            }
+            if (tc2R !== undefined || tc2G !== undefined || tc2B !== undefined) {
+                const tmp2 = { r: 1, g: 1, b: 1 };
+                this.objColor2.getRGB(tmp2 as any, SRGBColorSpace);
+                this.objColor2.setRGB(
+                    tc2R !== undefined ? tc2R : tmp2.r,
+                    tc2G !== undefined ? tc2G : tmp2.g,
+                    tc2B !== undefined ? tc2B : tmp2.b,
+                    SRGBColorSpace,
+                );
+            }
+            const a1 = tcA !== undefined ? tcA : 1;
+            const a2 = tc2A !== undefined ? tc2A : 1;
+            this.config.trackColor = '#' + this.objColor1.getHexString(SRGBColorSpace)
+                + (a1 < 1 ? Math.round(Math.max(0, Math.min(1, a1)) * 255).toString(16).padStart(2, '0') : '');
+            this.config.trackColor2 = '#' + this.objColor2.getHexString(SRGBColorSpace)
+                + (a2 < 1 ? Math.round(Math.max(0, Math.min(1, a2)) * 255).toString(16).padStart(2, '0') : '');
             if (this._manager) this._manager.applyObjectFloorColors(this);
             dirty = true;
+        } else if ((has('trackColorR') || has('trackColorG') || has('trackColorB') || has('trackColorA')
+            || has('trackColor2R') || has('trackColor2G') || has('trackColor2B')) && snap) {
+            const init1 = String(snap.objProps.trackColor ?? 'ffffff');
+            const init2 = String(snap.objProps.trackColor2 ?? init1);
+            if (this.config.trackColor !== init1 || this.config.trackColor2 !== init2) {
+                this.config.trackColor = init1;
+                this.config.trackColor2 = init2;
+                this.objColor1.set(parseDecoColor(init1, 'ffffff')[0]);
+                this.objColor2.set(parseDecoColor(init2, 'ffffff')[0]);
+                if (this._manager) this._manager.applyObjectFloorColors(this);
+                dirty = true;
+            }
         }
 
-        // SetObject：统一收集所有变化的属性，一次性重建 Object 视觉。
-        // 比较对象是 config（applyObjectPropsTo 会写回 config），无需额外缓存字段。
+        // SetObject 连续缓动通道（trackOpacity / trackIconAngle / planetColor / planetTailColor / trackGlowColor）
+        const toTween = sampleAny('trackOpacity');
+        const targetTO = toTween !== undefined ? toTween : (has('trackOpacity') && snap ? Number(snap.objProps.trackOpacity ?? 100) : undefined);
+        if (targetTO !== undefined && targetTO !== this.config.trackOpacity) {
+            this.config.trackOpacity = targetTO;
+            this.config.opacity = targetTO;
+            this._opacityProp = targetTO / 100;
+            this.currentOpacity = this._opacityProp * this._floorOpacity;
+            if (this._manager) this._manager._objFloorDirty = true;
+            dirty = true;
+        }
+        const tiaTween = sampleAny('trackIconAngle');
+        const targetTIA = tiaTween !== undefined ? tiaTween : (has('trackIconAngle') && snap ? Number(snap.objProps.trackIconAngle ?? 0) : undefined);
+        if (targetTIA !== undefined && targetTIA !== this.config.trackIconAngle) {
+            this.config.trackIconAngle = targetTIA;
+            if (this.iconSprite) {
+                const rad = -(targetTIA * Math.PI / 180);
+                if (this.iconSprite instanceof Mesh) this.iconSprite.rotation.z = rad;
+                else (this.iconSprite.material as SpriteMaterial).rotation = rad;
+            }
+            dirty = true;
+        }
+        const pcR = sampleAny('planetColorR'), pcG = sampleAny('planetColorG'), pcB = sampleAny('planetColorB'), pcA = sampleAny('planetColorA');
+        const presetForGlow = this.config.planetColorType;
+        const customPlanetColor = presetForGlow == null || presetForGlow === 'Custom';
+        if (pcR !== undefined || pcG !== undefined || pcB !== undefined || pcA !== undefined) {
+            const body = this.objectGroup?.getObjectByName('planetBody') as Mesh | undefined;
+            if (body && body.material instanceof MeshBasicMaterial) {
+                const tmp = { r: 1, g: 1, b: 1 };
+                body.material.color.getRGB(tmp as any, SRGBColorSpace);
+                const r = pcR ?? tmp.r;
+                const g = pcG ?? tmp.g;
+                const b = pcB ?? tmp.b;
+                body.material.color.setRGB(r, g, b, SRGBColorSpace);
+                if (pcA !== undefined) {
+                    this.objPlanetAlpha = pcA;
+                    body.material.opacity = pcA;
+                    body.material.transparent = true;
+                }
+                if (customPlanetColor) {
+                    const glow = this.objectGroup?.getObjectByName('planetGlow') as Mesh | undefined;
+                    if (glow && glow.material instanceof MeshBasicMaterial) {
+                        glow.material.color.setRGB(r, g, b, SRGBColorSpace);
+                        if (pcA !== undefined) glow.material.opacity = 0.4 * pcA;
+                    }
+                }
+            }
+            dirty = true;
+        } else if ((has('planetColorR') || has('planetColorG') || has('planetColorB') || has('planetColorA')) && snap) {
+            const [hex, a] = parseDecoColor(snap.objProps.planetColor, 'ffffff');
+            const body = this.objectGroup?.getObjectByName('planetBody') as Mesh | undefined;
+            if (body && body.material instanceof MeshBasicMaterial) {
+                const isPresetTex = this.config.planetColorType === 'DefaultRed' || this.config.planetColorType === 'DefaultBlue';
+                const preset = planetPresetColor(this.config.planetColorType ?? 'DefaultRed');
+                body.material.color.set(isPresetTex ? '#ffffff' : (preset ?? hex));
+                this.objPlanetAlpha = a;
+                body.material.opacity = a;
+                if (customPlanetColor) {
+                    const glow = this.objectGroup?.getObjectByName('planetGlow') as Mesh | undefined;
+                    if (glow && glow.material instanceof MeshBasicMaterial) {
+                        glow.material.color.set(hex);
+                        glow.material.opacity = 0.4 * a;
+                    }
+                }
+            }
+        }
+        const ptR = sampleAny('planetTailColorR'), ptG = sampleAny('planetTailColorG'), ptB = sampleAny('planetTailColorB');
+        if (ptR !== undefined || ptG !== undefined || ptB !== undefined) {
+            const c = new Color();
+            c.setRGB(ptR ?? 1, ptG ?? 1, ptB ?? 1, SRGBColorSpace);
+            this.setPlanetTrailColor(c);
+            dirty = true;
+        } else if ((has('planetTailColorR') || has('planetTailColorG') || has('planetTailColorB')) && snap) {
+            const [hex] = parseDecoColor(snap.objProps.planetTailColor ?? snap.objProps.planetColor, 'ffffff');
+            this.setPlanetTrailColor(new Color(hex));
+        }
+
+        // SetObject：需要重建几何/材质的离散及角度属性
         const objProps: Record<string, unknown> = {};
-        const setObj = (prop: string, key: string): void => {
+        const setObj = (prop: string, key: string, fallbackInit?: unknown): void => {
             const v = sampleAnyDiscrete(prop);
-            if (v === undefined) return;
-            if ((this.config as any)[key] === v) return;
-            objProps[key] = v;
+            const target = v !== undefined ? v : (has(prop) && snap ? (snap.objProps[key] ?? fallbackInit) : undefined);
+            if (target === undefined) return;
+            if ((this.config as any)[key] === target) return;
+            objProps[key] = target;
         };
-        setObj('planetColor', 'planetColor');
-        setObj('planetTailColor', 'planetTailColor');
-        setObj('trackColor', 'trackColor');
-        setObj('trackColor2', 'trackColor2');
-        setObj('trackOpacity', 'trackOpacity');
-        setObj('trackIcon', 'trackIcon');
-        setObj('trackStyle', 'trackStyle');
-        setObj('trackAngle', 'trackAngle');
+        const taTween = sampleAny('trackAngle');
+        const targetTA = taTween !== undefined ? taTween : (has('trackAngle') && snap ? snap.objProps.trackAngle : undefined);
+        if (typeof targetTA === 'number' && Math.abs(targetTA - (this.config.trackAngle ?? 180)) > 1e-3) {
+            objProps.trackAngle = targetTA;
+        }
         setObj('trackColorType', 'trackColorType');
+        setObj('trackStyle', 'trackStyle');
+        setObj('trackIcon', 'trackIcon');
         setObj('trackColorAnimDuration', 'trackColorAnimDuration');
-        setObj('trackIconAngle', 'trackIconAngle');
         setObj('trackIconFlipped', 'trackIconFlipped');
         setObj('trackRedSwirl', 'trackRedSwirl');
         setObj('trackGraySetSpeedIcon', 'trackGraySetSpeedIcon');
@@ -1683,8 +2144,25 @@ class DecorationInstance {
     }
 
     public reset(): void {
+        const snap = this._initSnapshot;
         this.config.visible = this.originalVisible;
         this.config.depth = this.originalDepth;
+        if (snap) {
+            this.config.decorationImage = snap.image;
+            this.config.decText = snap.text;
+            this.config.maskingType = snap.maskingType;
+            this.config.useMaskingDepth = snap.useMaskingDepth;
+            this.config.maskingFrontDepth = snap.maskingFrontDepth;
+            this.config.maskingBackDepth = snap.maskingBackDepth;
+            if (this.config.decorationType === DecorationType.Object && this._manager) {
+                Object.assign(this.config, snap.objProps);
+                this._manager.applyObjectPropsTo(this, snap.objProps as any);
+            } else if (this.config.decorationType === DecorationType.Text && this._manager) {
+                this._manager.applyTextTo(this, snap.text);
+            } else if (this.config.decorationType === DecorationType.Image && this._manager && this._lastImage !== null) {
+                this._manager.applyImageTo(this, snap.image);
+            }
+        }
         // 恢复 SetPlacementType 变更前的参考系与 startPos
         if (this._placementChanged) {
             this.config.relativeTo = this._originalRelativeTo;
@@ -1704,11 +2182,16 @@ class DecorationInstance {
         this.recomputeOpacity();
         this.currentPosition.copy(this.startPos);
         this.pivotPos.copy(this.startPos);
+        this._floorOpacity = 1;
+        this._screenClampActive = this.config.relativeTo === DecPlacementType.Camera
+            || this.config.relativeTo === DecPlacementType.CameraAspect;
         this.currentParallax.set(this.config.parallax[0] / 100, this.config.parallax[1] / 100);
         this.currentParallaxOffset.set(this.config.parallaxOffset[0], this.config.parallaxOffset[1]);
-        this.visualGroup.position.set(this.config.pivotOffset[0], this.config.pivotOffset[1], 0);
+        this.currentPivotOffset.set(this.config.pivotOffset[0], this.config.pivotOffset[1]);
+        const [effX, effY] = this.getEffectivePivotOffset();
+        this.visualGroup.position.set(effX, effY, 0);
         if (this.instSlot && this.instRenderer) {
-            this.instRenderer.updatePivot(this.instSlot, this.config.pivotOffset[0], this.config.pivotOffset[1]);
+            this.instRenderer.updatePivot(this.instSlot, effX + this.cropOffX, effY + this.cropOffY);
         }
         // 清采样缓存：重置后下一帧 updateAnimation 会重新采样应用到当前状态
         this._lastImage = null;
@@ -1774,7 +2257,7 @@ export class DecorationManager {
         }
     }
     private taggedDecorations: Map<string, DecorationInstance[]> = new Map();
-    private decorationEventsTimeline: { time: number; event: any }[] = [];
+    private decorationEventsTimeline: { time: number; event: any; hostFloor: number }[] = [];
     private pendingDecorationEvents: any[] = [];
     // 装饰事件源（AddDecoration/AddText/AddObject/AddParticle）与分帧创建游标
     private _decoSources: any[] = [];
@@ -1802,6 +2285,8 @@ export class DecorationManager {
     private textures = new DecorationTextureStore();
     /** Object(Floor) 的实例化批次（见 ObjectFloorBatch.ts）。 */
     public objectFloorBatch: ObjectFloorBatchManager | null = null;
+    /** 背景层（depth >= 0）Object(Floor) 的实例化批次。 */
+    public bgObjectFloorBatch: ObjectFloorBatchManager | null = null;
     /** 批次需要重刷一次（新建装饰后，即使相机没动也要写一遍实例数据）。 */
     private _objFloorDirty = true;
     /** 编辑器直接改 transform 后，下一帧强制走完整位置/剔除刷新。 */
@@ -1809,6 +2294,7 @@ export class DecorationManager {
     private floorGeoCache: Map<string, { positions: Float32Array; indices: Uint32Array; mask: Float32Array; vertexCount: number }> = new Map();
     private trailGeoCache: Map<string, Mesh> = new Map();
     private customImages: Map<string, string> = new Map();
+    private customImageBlobs: Map<string, Blob> = new Map();
     private _lastCamX = 0; private _lastCamY = 0; private _lastCamZoom = 0;
     /** 上一帧相机旋转（屏幕锚定/lockRotation 装饰必须随旋转重算）。 */
     private _lastCamRot = NaN;
@@ -1827,10 +2313,11 @@ export class DecorationManager {
     // 网格按锚点索引：锚点在视口外但画布巨大的装饰必须靠查询范围外扩才不会被
     // 误剔除。该值随观察到的最大半宽/半高增长（美术图常达数千单位）。
     private _staticQueryPad = 8;
-    private _tilePositions: Map<number, { x: number; y: number; z: number; sx: number; sy: number; rotation: number }> = new Map();
+    private _tilePositions: Map<number, { x: number; y: number; z: number; sx: number; sy: number; rotation: number; opacity: number }> = new Map();
     // Floors referenced by stickToFloor decorations this frame (avoids sampling all tiles)
     private _stickFloors: Set<number> = new Set();
     private _visibleStaticSet: Set<DecorationInstance> = new Set();
+    private _prevVisibleStatic: Set<DecorationInstance> = new Set();
     // base z → rank counter, rebuilt each frame for same-depth tie-breaking
     private _rankCounters: Map<number, number> = new Map();
     private instancedRenderer: DecorationInstancedRenderer;
@@ -1868,6 +2355,7 @@ export class DecorationManager {
         this.instancedRenderer = new DecorationInstancedRenderer(this.container);
         if (USE_OBJECT_FLOOR_BATCH) {
             this.objectFloorBatch = new ObjectFloorBatchManager(this.container);
+            this.bgObjectFloorBatch = new ObjectFloorBatchManager(this.backgroundGroup);
         }
         // 背景混合（Overlay/SoftLight）装饰的独立场景，单独渲染一遍。
         this.backdropGroup.name = 'BackdropBlendContainer';
@@ -1876,9 +2364,8 @@ export class DecorationManager {
         this.backgroundScene.add(this.backgroundGroup);
     }
 
-    private isBackgroundDeco(deco: DecorationInstance): boolean {
-        return (deco.config.depth ?? 0) >= 0
-            && deco.config.decorationType !== DecorationType.Object;
+    public isBackgroundDeco(deco: DecorationInstance): boolean {
+        return (deco.config.depth ?? 0) >= 0 && !deco.config.syncFloorDepth;
     }
 
     /** 当前是否存在必须移到背景 pass 的 depth >= 0 装饰。 */
@@ -1889,8 +2376,34 @@ export class DecorationManager {
         return false;
     }
 
+    /** 背景层是否存在可见的 BackdropBlend 装饰（决定 renderBackgroundPass 是否分两遍）。 */
+    public hasActiveBackgroundBlend(): boolean {
+        if (!this._backgroundPassEnabled) return false;
+        for (const d of this.decoList) {
+            if (!this.isBackgroundDeco(d) || !d.backdropMat || !d.container.visible) continue;
+            if ((d.backdropMat.uniforms.uOpacity.value as number) > 0.0005) return true;
+        }
+        return false;
+    }
+
+    /** 切换背景场景内普通装饰 vs BackdropBlend 装饰的可见性（两遍渲染用）。 */
+    public setBackgroundBlendPassMode(mode: 'normal' | 'blend' | 'all'): void {
+        this.bgObjectFloorBatch?.setVisible(mode !== 'blend');
+        for (const d of this.decoList) {
+            if (!this.isBackgroundDeco(d)) continue;
+            const wantVis = d.isEffectiveVisible;
+            if (mode === 'all') {
+                d.container.visible = wantVis;
+            } else if (mode === 'normal') {
+                d.container.visible = wantVis && !d.backdropMat;
+            } else {
+                d.container.visible = wantVis && !!d.backdropMat;
+            }
+        }
+    }
+
     /**
-     * Player 在 WebGL 下开启背景独立 pass。depth >= 0 的 Image/Text/Particle
+     * Player 在 WebGL 下开启背景独立 pass。depth >= 0 的非 syncFloorDepth 装饰
      * 不再留在主场景，否则背景图/轨道会与它们的叠放顺序错误。
      */
     public setBackgroundPassEnabled(enabled: boolean): void {
@@ -1902,7 +2415,15 @@ export class DecorationManager {
             // 背景 pass 开关会改变 Image 的实例化/backdrop 材质选择，必须重建。
             if (this.isBackgroundDeco(d) && d.config.decorationType === DecorationType.Image) {
                 const key = this.decoTextureKey(d, d.config.decorationImage);
-                d.setupVisual(d.config.decorationImage ? (this.textures.get(key) ?? null) : null);
+                if (!d.config.decorationImage) {
+                    d.setupVisual(null);
+                } else {
+                    const tex = this.textures.get(key);
+                    if (tex) {
+                        this.configureTextureRepeat(tex, d);
+                        d.setupVisual(tex);
+                    }
+                }
             } else if (this.isBackgroundDeco(d) && d.config.decorationType === DecorationType.Text) {
                 this.setupTextVisual(d, {
                     decText: d.config.decText ?? '',
@@ -1919,7 +2440,11 @@ export class DecorationManager {
     public syncDecorationParent(deco: DecorationInstance): void {
         const background = this._backgroundPassEnabled && this.isBackgroundDeco(deco);
         if (background) {
+            this.detachFromBackdrop(deco);
             if (deco.container.parent !== this.backgroundGroup) this.backgroundGroup.add(deco.container);
+            if (deco.planetTrail && deco.planetTrail.mesh.parent !== this.backgroundGroup) {
+                this.backgroundGroup.add(deco.planetTrail.mesh);
+            }
             return;
         }
         if (deco.backdropMat) {
@@ -1927,6 +2452,9 @@ export class DecorationManager {
             return;
         }
         if (deco.container.parent !== this.container) this.container.add(deco.container);
+        if (deco.planetTrail && deco.planetTrail.mesh.parent !== this.container) {
+            this.container.add(deco.planetTrail.mesh);
+        }
     }
 
     public getBackgroundScene(): Scene { return this.backgroundScene; }
@@ -2036,11 +2564,11 @@ export class DecorationManager {
         const entryOrder = new Map<any, number>();
         for (let i = 0; i < entries.length; i++) entryOrder.set(entries[i], i);
 
-        const byTag = new Map<string, { time: number; event: any }[]>();
+        const byTag = new Map<string, { time: number; event: any; hostFloor: number }[]>();
         for (const entry of entries) {
             const event = entry.event;
             if (!isEventActive(event)) continue;
-            const tags = (event.tag || 'NO TAG').split(/\s+/).filter(Boolean);
+            const tags = parseDecoTags(event.tag);
             for (const tg of tags) {
                 let list = byTag.get(tg);
                 if (!list) { list = []; byTag.set(tg, list); }
@@ -2052,9 +2580,9 @@ export class DecorationManager {
         // 目标值基于装饰自身初始值计算——同 tag 不同 scale/position 的装饰互不影响。
         for (const deco of this.decoList) {
             const kv = `deco:${deco.config.id}`;
-            const decoTags = (deco.config.tag || 'NO TAG').split(/\s+/).filter(Boolean);
+            const decoTags = parseDecoTags(deco.config.tag);
             // 该装饰匹配到的事件（多 tag 时合并去重并按时间排序）
-            let matched: { time: number; event: any }[];
+            let matched: { time: number; event: any; hostFloor: number }[];
             if (decoTags.length === 1) {
                 matched = byTag.get(decoTags[0]) || [];
             } else {
@@ -2099,7 +2627,7 @@ export class DecorationManager {
             let curStartY = basePosY;
 
             for (const entry of matched) {
-                const { time: eventTime, event } = entry;
+                const { time: eventTime, event, hostFloor } = entry;
 
                 // SetText / SetObject：离散轨（decText / 物体属性）
                 if (event.eventType === 'SetText') {
@@ -2107,59 +2635,98 @@ export class DecorationManager {
                     continue;
                 }
                 if (event.eventType === 'SetObject') {
-                    // SetObject 解码：duration = duration * crotchet。
-                    const soBpm = this.tileBPM[event.floor ?? 0] || 100;
+                    // SetObject 解码：duration = duration * crotchet（用宿主 floor 的 BPM）。
+                    const soBpm = this.tileBPM[hostFloor] || 100;
                     const soDur = ((event.duration || 0) * 60 / soBpm) / this.songPitch;
                     const soHasDur = soDur > 0;
                     const soEnd = eventTime + soDur;
                     const soEase = event.ease || 'Linear';
-                    // SetFloorColor：trackColor/secondaryTrackColor 是颜色组 tween
-                    // （先 kill-complete 旧 Color tween）。复刻用 6 条 RGB keyframe，
-                    // 逐帧重算 Object(Floor) 顶点色（applyObjectFloorColors）。
-                    const t1Used = event.trackColor !== undefined && !event.disabled?.trackColor;
-                    const t2Used = event.secondaryTrackColor !== undefined && !event.disabled?.secondaryTrackColor;
+                    // SetFloorColor：trackColor/secondaryTrackColor 是颜色组 tween（保留当前色与 alpha）
+                    const t1Used = event.trackColor !== undefined && isFieldEnabled(event, 'trackColor');
+                    const t2Used = event.secondaryTrackColor !== undefined && isFieldEnabled(event, 'secondaryTrackColor');
                     if ((t1Used || t2Used) && deco.config.decorationType === DecorationType.Object) {
-                        const base1 = parseDecoColor(deco.config.trackColor, 'ffffff')[0];
-                        const base2 = parseDecoColor(deco.config.trackColor2 ?? deco.config.trackColor, 'ffffff')[0];
-                        const e1 = hexToRGB01(t1Used ? parseDecoColor(event.trackColor, 'ffffff')[0] : base1);
-                        const e2 = hexToRGB01(t2Used ? parseDecoColor(event.secondaryTrackColor, 'ffffff')[0] : base2);
-                        const b1 = hexToRGB01(base1);
-                        const b2 = hexToRGB01(base2);
-                        const defs: [string, number, number][] = [
-                            ['trackColorR', e1[0], b1[0]], ['trackColorG', e1[1], b1[1]], ['trackColorB', e1[2], b1[2]],
-                            ['trackColor2R', e2[0], b2[0]], ['trackColor2G', e2[1], b2[1]], ['trackColor2B', e2[2], b2[2]],
+                        const [base1Hex, base1A] = parseDecoColor(deco.config.trackColor, 'debb7b');
+                        const [base2Hex, base2A] = parseDecoColor(deco.config.trackColor2, 'ffffff');
+                        const b1 = hexToRGB01(base1Hex);
+                        const b2 = hexToRGB01(base2Hex);
+                        const cur1 = [
+                            tm.sample(kv, 'trackColorR', eventTime) ?? b1[0],
+                            tm.sample(kv, 'trackColorG', eventTime) ?? b1[1],
+                            tm.sample(kv, 'trackColorB', eventTime) ?? b1[2],
+                            tm.sample(kv, 'trackColorA', eventTime) ?? base1A,
                         ];
-                        for (const [prop, end, base] of defs) {
-                            const start = tm.sample(kv, prop, eventTime) ?? base;
+                        const cur2 = [
+                            tm.sample(kv, 'trackColor2R', eventTime) ?? b2[0],
+                            tm.sample(kv, 'trackColor2G', eventTime) ?? b2[1],
+                            tm.sample(kv, 'trackColor2B', eventTime) ?? b2[2],
+                            tm.sample(kv, 'trackColor2A', eventTime) ?? base2A,
+                        ];
+                        const parsed1 = t1Used ? parseDecoColor(event.trackColor, 'ffffff') : null;
+                        const parsed2 = t2Used ? parseDecoColor(event.secondaryTrackColor, 'ffffff') : null;
+                        const e1 = parsed1 ? [...hexToRGB01(parsed1[0]), parsed1[1]] : cur1;
+                        const e2 = parsed2 ? [...hexToRGB01(parsed2[0]), parsed2[1]] : cur2;
+                        const defs: [string, number, number][] = [
+                            ['trackColorR', e1[0], cur1[0]], ['trackColorG', e1[1], cur1[1]],
+                            ['trackColorB', e1[2], cur1[2]], ['trackColorA', e1[3], cur1[3]],
+                            ['trackColor2R', e2[0], cur2[0]], ['trackColor2G', e2[1], cur2[1]],
+                            ['trackColor2B', e2[2], cur2[2]], ['trackColor2A', e2[3], cur2[3]],
+                        ];
+                        for (const [prop, end, start] of defs) {
                             if (soHasDur) tm.addTweenKillComplete(kv, prop, eventTime, soEnd, start, end, soEase);
                             else tm.addInstantEvent(kv, prop, eventTime, end);
                         }
                     }
-                    // SetObject 解码的全部字段（含 disabled[key] 门控）。
-                    // 字符串类走 String()，数值/布尔原样/解析。
+                    // SetObject 其余连续缓动字段（planetColor / planetTailColor / trackOpacity / trackAngle / trackIconAngle）
+                    if (event.planetColor !== undefined && isFieldEnabled(event, 'planetColor')) {
+                        const [pHex, pA] = parseDecoColor(event.planetColor, 'ffffff');
+                        const [er, eg, eb] = hexToRGB01(pHex);
+                        const [bHex, bA] = parseDecoColor(deco.config.planetColor ?? deco.config.color, 'ffffff');
+                        const [br, bg, bb] = hexToRGB01(bHex);
+                        for (const [prop, end, fb] of [['planetColorR', er, br], ['planetColorG', eg, bg], ['planetColorB', eb, bb], ['planetColorA', pA, bA]] as [string, number, number][]) {
+                            const start = tm.sample(kv, prop, eventTime) ?? fb;
+                            if (soHasDur) tm.addTweenKillComplete(kv, prop, eventTime, soEnd, start, end, soEase);
+                            else tm.addInstantEvent(kv, prop, eventTime, end);
+                        }
+                    }
+                    if (event.planetTailColor !== undefined && isFieldEnabled(event, 'planetTailColor')) {
+                        const [ptHex] = parseDecoColor(event.planetTailColor, 'ffffff');
+                        const [er, eg, eb] = hexToRGB01(ptHex);
+                        const [bHex] = parseDecoColor(deco.config.planetTailColor ?? deco.config.planetColor, 'ffffff');
+                        const [br, bg, bb] = hexToRGB01(bHex);
+                        for (const [prop, end, fb] of [['planetTailColorR', er, br], ['planetTailColorG', eg, bg], ['planetTailColorB', eb, bb]] as [string, number, number][]) {
+                            const start = tm.sample(kv, prop, eventTime) ?? fb;
+                            if (soHasDur) tm.addTweenKillComplete(kv, prop, eventTime, soEnd, start, end, soEase);
+                            else tm.addInstantEvent(kv, prop, eventTime, end);
+                        }
+                    }
+                    const tweenNumFields: [string, string, number][] = [
+                        ['trackOpacity', 'trackOpacity', Number(deco.config.trackOpacity ?? deco.config.opacity ?? 100)],
+                        ['trackAngle', 'trackAngle', Number(deco.config.trackAngle ?? 180)],
+                        ['trackIconAngle', 'trackIconAngle', Number(deco.config.trackIconAngle ?? 0)],
+                    ];
+                    for (const [evKey, prop, fb] of tweenNumFields) {
+                        if (event[evKey] !== undefined && event[evKey] !== null && isFieldEnabled(event, evKey)) {
+                            const end = Number(event[evKey]);
+                            if (!Number.isFinite(end)) continue;
+                            const start = tm.sample(kv, prop, eventTime) ?? fb;
+                            if (soHasDur) tm.addTweenKillComplete(kv, prop, eventTime, soEnd, start, end, soEase);
+                            else tm.addInstantEvent(kv, prop, eventTime, end);
+                        }
+                    }
+                    // SetObject 离散字段（含 isFieldEnabled 门控）
                     const strFields: [string, string][] = [
-                        ['planetColor', 'planetColor'],
-                        ['planetTailColor', 'planetTailColor'],
                         ['trackColorType', 'trackColorType'],
                         ['trackStyle', 'trackStyle'],
                         ['trackIcon', 'trackIcon'],
                         ['trackGlowColor', 'trackGlowColor'],
                     ];
                     for (const [evKey, prop] of strFields) {
-                        if (event[evKey] !== undefined && !event.disabled?.[evKey]) {
+                        if (event[evKey] !== undefined && isFieldEnabled(event, evKey)) {
                             tm.addDiscreteKeyframe(kv, prop, eventTime, String(event[evKey]));
                         }
                     }
-                    const numFields: [string, string][] = [
-                        ['trackOpacity', 'trackOpacity'],
-                        ['trackAngle', 'trackAngle'],
-                        ['trackColorAnimDuration', 'trackColorAnimDuration'],
-                        ['trackIconAngle', 'trackIconAngle'],
-                    ];
-                    for (const [evKey, prop] of numFields) {
-                        if (event[evKey] !== undefined && !event.disabled?.[evKey]) {
-                            tm.addDiscreteKeyframe(kv, prop, eventTime, event[evKey]);
-                        }
+                    if (event.trackColorAnimDuration !== undefined && isFieldEnabled(event, 'trackColorAnimDuration')) {
+                        tm.addDiscreteKeyframe(kv, 'trackColorAnimDuration', eventTime, Number(event.trackColorAnimDuration) || 2);
                     }
                     const boolFields: [string, string][] = [
                         ['trackIconFlipped', 'trackIconFlipped'],
@@ -2169,7 +2736,7 @@ export class DecorationManager {
                         ['trackIconOutlines', 'trackIconOutlines'],
                     ];
                     for (const [evKey, prop] of boolFields) {
-                        if (event[evKey] !== undefined && !event.disabled?.[evKey]) {
+                        if (event[evKey] !== undefined && isFieldEnabled(event, evKey)) {
                             tm.addDiscreteKeyframe(kv, prop, eventTime, parseEventVisible(event[evKey]));
                         }
                     }
@@ -2177,12 +2744,14 @@ export class DecorationManager {
                 }
                 if (event.eventType !== 'MoveDecorations') continue;
 
-                const floor = event.floor ?? 0;
-                const bpm = this.tileBPM[floor] || 100;
+                const bpm = this.tileBPM[hostFloor] || 100;
                 // crotchet = 60/(bpm*pitch*speed)；tileBPM 只含 speed，故再 /pitch。
                 const duration = ((event.duration || 0) * 60 / bpm) / this.songPitch;
                 const ease = event.ease || 'Linear';
-                const movementType = this.parsePlacement(event.relativeTo);
+                const movementType = (event.relativeTo === undefined || event.relativeTo === null
+                    || event.relativeTo === '' || !isFieldEnabled(event, 'relativeTo'))
+                    ? DecPlacementType.LastPosition
+                    : this.parsePlacement(event.relativeTo);
                 const isLastPos = movementType === DecPlacementType.LastPosition;
                 const endTime = eventTime + duration;
                 const hasDur = duration > 0;
@@ -2190,11 +2759,15 @@ export class DecorationManager {
                 // SetPlacementType: a non-disabled relativeTo (≠ LastPosition)
                 // re-parents the decoration at trigger time, re-deriving startPos
                 // from the decoration's OWN source-event position in the new frame.
-                if (event.relativeTo !== undefined && !event.disabled?.relativeTo && !isLastPos) {
+                if (event.relativeTo !== undefined && isFieldEnabled(event, 'relativeTo') && !isLastPos) {
                     tm.addDiscreteKeyframe(kv, 'placement', eventTime, String(event.relativeTo));
+                    const af = deco.config.anchorFloor ?? deco.config.floor ?? 0;
+                    const liveTile = movementType === DecPlacementType.Tile
+                        ? tm.samplePosition(`tile:${af}`, eventTime)
+                        : null;
                     const sp = this.computeStartPos(
                         deco.config.position, movementType,
-                        deco.config.anchorFloor ?? deco.config.floor);
+                        af, liveTile);
                     curStartX = sp.x;
                     curStartY = sp.y;
                     placementForOffset = movementType;
@@ -2204,9 +2777,7 @@ export class DecorationManager {
                     || placementForOffset === DecPlacementType.CameraAspect;
                 const offScale = isCamPlacement ? this.officialTileSize : ts;
 
-                if (event.positionOffset !== undefined && !event.disabled?.positionOffset) {
-                    // [null, x] = "这一轴不改"（原版 schema 是 nullable）。不能把 null 当 0：
-                    // 否则每次带 [null,null] 的 MoveDecorations 都会把装饰位置重置回基准。
+                if (event.positionOffset !== undefined && isFieldEnabled(event, 'positionOffset')) {
                     const npos = this.parseVec2Nullable(event.positionOffset);
                     const startX = tm.sample(kv, 'positionX', eventTime) ?? basePosX;
                     const startY = tm.sample(kv, 'positionY', eventTime) ?? basePosY;
@@ -2222,7 +2793,7 @@ export class DecorationManager {
                     }
                 }
 
-                if (event.rotationOffset !== undefined && event.rotationOffset !== null && !event.disabled?.rotationOffset) {
+                if (event.rotationOffset !== undefined && event.rotationOffset !== null && isFieldEnabled(event, 'rotationOffset')) {
                     const endRot = Number(event.rotationOffset);
                     const startRot = tm.sample(kv, 'rotation', eventTime) ?? 0;
                     if (hasDur) {
@@ -2232,9 +2803,7 @@ export class DecorationManager {
                     }
                 }
 
-                if (event.scale !== undefined && !event.disabled?.scale) {
-                    // scale 也是逐轴 nullable：[null,x] 表示该轴不改。
-                    // 当成 0 会把装饰整块缩没（"装饰莫名消失"的元凶）。
+                if (event.scale !== undefined && isFieldEnabled(event, 'scale')) {
                     const s = this.parseVec2Nullable(event.scale);
                     const startSX = tm.sample(kv, 'scaleX', eventTime) ?? (deco.config.scale[0] / 100);
                     const startSY = tm.sample(kv, 'scaleY', eventTime) ?? (deco.config.scale[1] / 100);
@@ -2250,9 +2819,7 @@ export class DecorationManager {
                     }
                 }
 
-                // opacity 虽然 schema 是 optional（非 nullable），但编辑器/转换器偶尔写 null，
-                // 不挡的话 `null/100 = 0` 会让装饰直接透明掉。
-                if (event.opacity !== undefined && event.opacity !== null && !event.disabled?.opacity) {
+                if (event.opacity !== undefined && event.opacity !== null && isFieldEnabled(event, 'opacity')) {
                     const endOp = event.opacity / 100;
                     const startOp = tm.sample(kv, 'opacity', eventTime) ?? baseOp0;
                     if (hasDur) {
@@ -2262,26 +2829,24 @@ export class DecorationManager {
                     }
                 }
 
-                if (event.parallax !== undefined && !event.disabled?.parallax) {
-                    const p = this.parseVec2(event.parallax, [100, 100]);
-                    const endParX = p[0] / 100;
-                    const endParY = p[1] / 100;
+                if (event.parallax !== undefined && isFieldEnabled(event, 'parallax')) {
+                    const p = this.parseVec2Nullable(event.parallax);
                     const startParX = tm.sample(kv, 'parallaxX', eventTime) ?? (deco.config.parallax[0] / 100);
                     const startParY = tm.sample(kv, 'parallaxY', eventTime) ?? (deco.config.parallax[1] / 100);
-                    if (hasDur) {
-                        tm.addTweenKillComplete(kv, 'parallaxX', eventTime, endTime, startParX, endParX, ease);
-                        tm.addTweenKillComplete(kv, 'parallaxY', eventTime, endTime, startParY, endParY, ease);
-                    } else {
-                        tm.addInstantEvent(kv, 'parallaxX', eventTime, endParX);
-                        tm.addInstantEvent(kv, 'parallaxY', eventTime, endParY);
+                    if (p[0] !== null) {
+                        const endParX = p[0] / 100;
+                        if (hasDur) tm.addTweenKillComplete(kv, 'parallaxX', eventTime, endTime, startParX, endParX, ease);
+                        else tm.addInstantEvent(kv, 'parallaxX', eventTime, endParX);
+                    }
+                    if (p[1] !== null) {
+                        const endParY = p[1] / 100;
+                        if (hasDur) tm.addTweenKillComplete(kv, 'parallaxY', eventTime, endTime, startParY, endParY, ease);
+                        else tm.addInstantEvent(kv, 'parallaxY', eventTime, endParY);
                     }
                 }
 
-                if (event.parallaxOffset !== undefined && !event.disabled?.parallaxOffset) {
+                if (event.parallaxOffset !== undefined && isFieldEnabled(event, 'parallaxOffset')) {
                     const po = this.parseVec2Nullable(event.parallaxOffset);
-                    // scrParallax.SetTrans 在屏幕锚定分支里也是把 parallaxOffset
-                    // 加到世界坐标上，因此它始终是本地世界单位（不能按 Camera 的
-                    // 屏幕单位处理）。
                     const poScale = ts;
                     const startPOX = tm.sample(kv, 'parallaxOffsetX', eventTime) ?? deco.config.parallaxOffset[0];
                     const startPOY = tm.sample(kv, 'parallaxOffsetY', eventTime) ?? deco.config.parallaxOffset[1];
@@ -2297,7 +2862,7 @@ export class DecorationManager {
                     }
                 }
 
-                if (event.pivotOffset !== undefined && !event.disabled?.pivotOffset) {
+                if (event.pivotOffset !== undefined && isFieldEnabled(event, 'pivotOffset')) {
                     const pv = this.parseVec2Nullable(event.pivotOffset);
                     const startPVX = tm.sample(kv, 'pivotOffsetX', eventTime) ?? deco.config.pivotOffset[0];
                     const startPVY = tm.sample(kv, 'pivotOffsetY', eventTime) ?? deco.config.pivotOffset[1];
@@ -2313,7 +2878,7 @@ export class DecorationManager {
                     }
                 }
 
-                if (event.color !== undefined && !event.disabled?.color) {
+                if (event.color !== undefined && isFieldEnabled(event, 'color')) {
                     const [cHex, cAlpha] = parseDecoColor(event.color, 'ffffff');
                     const [eR, eG, eB] = hexToRGB01(cHex);
                     const sR = tm.sample(kv, 'colorR', eventTime) ?? baseCR;
@@ -2334,29 +2899,27 @@ export class DecorationManager {
                 }
 
                 // 离散即时属性
-                if (event.decorationImage !== undefined && !event.disabled?.decorationImage) {
+                if (event.decorationImage !== undefined && isFieldEnabled(event, 'decorationImage')) {
                     tm.addDiscreteKeyframe(kv, 'image', eventTime, String(event.decorationImage));
                 }
-                if (event.depth !== undefined && !event.disabled?.depth) {
+                if (event.depth !== undefined && isFieldEnabled(event, 'depth')) {
                     tm.addDiscreteKeyframe(kv, 'depth', eventTime, event.depth);
                 }
-                if (event.visible !== undefined && !event.disabled?.visible) {
+                if (event.visible !== undefined && isFieldEnabled(event, 'visible')) {
                     tm.addDiscreteKeyframe(kv, 'visible', eventTime, parseEventVisible(event.visible));
                 }
-                if (event.maskingType !== undefined && !event.disabled?.maskingType) {
+                if (event.maskingType !== undefined && isFieldEnabled(event, 'maskingType')) {
                     tm.addDiscreteKeyframe(kv, 'maskingType', eventTime, String(event.maskingType));
                 }
-                if (event.useMaskingDepth !== undefined && !event.disabled?.useMaskingDepth) {
+                if (event.useMaskingDepth !== undefined && isFieldEnabled(event, 'useMaskingDepth')) {
                     tm.addDiscreteKeyframe(kv, 'useMaskingDepth', eventTime, parseEventVisible(event.useMaskingDepth));
                 }
-                if (event.maskingFrontDepth !== undefined && !event.disabled?.maskingFrontDepth) {
+                if (event.maskingFrontDepth !== undefined && isFieldEnabled(event, 'maskingFrontDepth')) {
                     tm.addDiscreteKeyframe(kv, 'maskingFrontDepth', eventTime, event.maskingFrontDepth);
                 }
-                if (event.maskingBackDepth !== undefined && !event.disabled?.maskingBackDepth) {
+                if (event.maskingBackDepth !== undefined && isFieldEnabled(event, 'maskingBackDepth')) {
                     tm.addDiscreteKeyframe(kv, 'maskingBackDepth', eventTime, event.maskingBackDepth);
                 }
-                // MoveDecorations 解码从不给 maskingTarget 赋值
-                // （maskingTargetUsed 恒为 false），所以运行期不改 maskingTarget。
             }
 
             // 诊断：把带运行期"离散变化"（换图 visible/maskingType/depth）的装饰时间轴打出来，
@@ -2436,14 +2999,14 @@ export class DecorationManager {
         const ts = this.tileSize;
         const isCam = relativeTo === DecPlacementType.Camera || relativeTo === DecPlacementType.CameraAspect;
 
-        // ADOFAI LevelEvent.FixDefaultValues: AddDecoration/AddText without an
-        // explicit `parallax` inherit it from `depth` (with ±1 collapsed to 0).
+        // AddDecoration/AddText without an explicit `parallax` inherit it from `depth`
+        // (with ±1 collapsed to 0); AddObject/AddParticle default to [0, 0] (world-fixed).
         const getsDepthParallax = event.eventType === 'AddDecoration' || event.eventType === 'AddText';
         const rawDepth = Number(event.depth ?? 0);
         const derivedParallax = (rawDepth === 1 || rawDepth === -1) ? 0 : rawDepth;
         const decoParallax: [number, number] = (event.parallax !== undefined && event.parallax !== null)
-            ? this.parseVec2(event.parallax, [100, 100])
-            : (getsDepthParallax ? [derivedParallax, derivedParallax] : [100, 100]);
+            ? this.parseVec2(event.parallax, [0, 0])
+            : (getsDepthParallax ? [derivedParallax, derivedParallax] : [0, 0]);
         // parallax 为 0 时 parallaxOffset 归零（Setup 语义）。
         const parallaxZero = decoParallax[0] === 0 && decoParallax[1] === 0;
 
@@ -2499,13 +3062,18 @@ export class DecorationManager {
             originalSize: parsedOriginalSize[0] != null && parsedOriginalSize[1] != null
                 ? [parsedOriginalSize[0], parsedOriginalSize[1]]
                 : undefined,
-            depth: event.depth || 0,
+            depth: (event.depth !== undefined && event.depth !== null)
+                ? Number(event.depth)
+                : (decoType === DecorationType.Object ? -1 : 0),
             color: (() => {
                 // v15 某些事件（如 AddParticle）的 color 是对象/数组结构 → 归一化为字符串
                 const c = event.color;
                 if (typeof c === 'string') return c;
                 if (c && typeof c === 'object' && typeof (c as any).color1 === 'string') return (c as any).color1;
-                if (typeof c === 'number') return '#' + (c >>> 0).toString(16).padStart(8, '0').slice(0, 6);
+                if (typeof c === 'number') {
+                    const [h, a] = parseDecoColor(c, 'ffffff');
+                    return a >= 1 ? h : h + Math.round(a * 255).toString(16).padStart(2, '0');
+                }
                 if (Array.isArray(c) || (c && typeof c === 'object' && typeof (c as any).r === 'number')) {
                     const [h, a] = parseDecoColor(c, 'ffffff');
                     return a >= 1 ? h : h + Math.round(a * 255).toString(16).padStart(2, '0');
@@ -2513,6 +3081,11 @@ export class DecorationManager {
                 return 'ffffff';
             })(),
             opacity: (() => {
+                // AddObject(Floor) 的整体透明度来自 trackOpacity，没有独立 opacity 字段
+                if (decoType === DecorationType.Object && normalizeObjectType(event.objectType) === 'Floor'
+                    && event.trackOpacity !== undefined && event.trackOpacity !== null && Number.isFinite(Number(event.trackOpacity))) {
+                    return Number(event.trackOpacity);
+                }
                 // 部分转换器会把 opacity/scaleMultiplier 写成 null；不能直接参与
                 // 除法/乘法，否则 null/100 = 0 会让整块装饰透明、null 倍缩放会消失。
                 const n = Number(event.opacity);
@@ -2529,13 +3102,13 @@ export class DecorationManager {
             stickToFloor: isEnabled(event.stickToFloor),
             syncFloorDepth: isEnabled(event.syncFloorDepth),
             floor,
-            objectType: event.objectType,
+            objectType: decoType === DecorationType.Object ? normalizeObjectType(event.objectType) : event.objectType,
             planetColorType: event.planetColorType,
             planetColor: event.planetColor,
             planetTailColor: event.planetTailColor,
-            trackColor: event.trackColor,
+            trackColor: event.trackColor ?? 'debb7b',
             // 官方 AddObject 副色字段 = secondaryTrackColor（trackColor2 只在 SetObject/内部使用）
-            trackColor2: event.secondaryTrackColor || event.trackColor2 || event.trackColor,
+            trackColor2: event.secondaryTrackColor || event.trackColor2 || 'ffffff',
             trackColorType: event.trackColorType,
             trackColorAnimDuration: event.trackColorAnimDuration,
             trackColorPulse: event.trackColorPulse,
@@ -2543,7 +3116,7 @@ export class DecorationManager {
             trackOpacity: event.trackOpacity,
             trackStyle: event.trackStyle,
             trackIcon: event.trackIcon,
-            trackAngle: event.trackAngle ?? 0,
+            trackAngle: event.trackAngle ?? 180,
             trackIconAngle: event.trackIconAngle ?? 0,
             trackIconFlipped: isEnabled(event.trackIconFlipped),
             trackRedSwirl: isEnabled(event.trackRedSwirl),
@@ -2557,7 +3130,7 @@ export class DecorationManager {
             useMaskingDepth: isEnabled(event.useMaskingDepth),
             maskingFrontDepth: event.maskingFrontDepth ?? 0,
             maskingBackDepth: event.maskingBackDepth ?? 0,
-            imageSmoothing: isEnabled(event.imageSmoothing),
+            imageSmoothing: isEnabled(event.imageSmoothing, true),
             tile: (() => {
                 const t = this.parseVec2Nullable(event.tile);
                 const x = t[0] ?? 1, y = t[1] ?? 1;
@@ -2570,6 +3143,8 @@ export class DecorationManager {
         // 必须在 setupVisual 之前挂 manager：缓存贴图可能同步回调 setupVisual，
         // 否则 Mask/Backdrop 拿不到 manager（stencil ref / backdrop pass 失效）。
         deco._manager = this;
+        const [initPx, initPy] = deco.getEffectivePivotOffset();
+        deco.visualGroup.position.set(initPx, initPy, 0);
         deco.originEvent = event;
         deco.sourceEvent = { ...event };
         deco.setInstancedRenderer(this.instancedRenderer);
@@ -2579,8 +3154,6 @@ export class DecorationManager {
         deco.startPos.copy(this.computeStartPos(rawPos, relativeTo, anchorFloor));
         deco.pivotPos.copy(deco.startPos);
         deco.currentPosition.copy(deco.startPos);
-        // setupTextVisual 需要异步字体加载完成后回写 manager。
-        deco._manager = this;
 
         if (decoType === DecorationType.Text) {
             if (!this.setupTextVisual(deco, event)) { deco.dispose(); return null; }
@@ -2588,13 +3161,21 @@ export class DecorationManager {
             if (!this.setupObjectVisual(deco, event)) { deco.dispose(); return null; }
             deco.updateTransform();
         } else if (decoType === DecorationType.Particle) {
-            if (!config.decorationImage) { deco.dispose(); return null; }
-            this.setupParticle(deco, event);
+            if (!config.decorationImage) {
+                this.createParticleSystem(deco, event, this.textures.placeholder);
+            } else {
+                this.setupParticle(deco, event);
+            }
         } else {
-            if (!config.decorationImage) { deco.dispose(); return null; }
-            if (!this.loadDecoTexture(config.decorationImage, deco)) { deco.dispose(); return null; }
+            if (!config.decorationImage) {
+                deco.setupVisual(null);
+            } else if (!this.loadDecoTexture(config.decorationImage, deco)) {
+                deco.dispose();
+                return null;
+            }
         }
 
+        deco.saveInitialSnapshot();
         this.registerDecoration(deco);
         return deco;
     }
@@ -2614,33 +3195,55 @@ export class DecorationManager {
                 if (ok) this.refreshTextDecorations();
             });
         }
-        const fontWeight = 'normal';
-        const lineSpacing = 0.75; // ADOUAC DecorationFonts：拉丁/默认行距
+        const isDefaultFont = !event.font || event.font === 'Default';
+        const rawText = String(event.decText ?? '');
+        const hasCjk = /[\u4e00-\u9fff\uac00-\ud7af\u3040-\u309f\u30a0-\u30ff]/u.test(rawText);
+        // ADOFAI DecorationFonts: Default 非中日韩字体行距约 0.85，其余/中日韩字体约 1.05
+        const lineSpacing = (isDefaultFont && !hasCjk) ? 0.85 : 1.05;
         const lineHeight = fontSize * lineSpacing;
-        const lines = String(event.decText ?? '').split('\n');
+        const richLines = parseUnityRichTextLines(rawText, fontSize);
+        const runFont = (run: RichTextRun): string =>
+            `${run.italic ? 'italic ' : ''}${run.bold ? 'bold ' : ''}${Math.round(fontSize * run.sizeScale)}px ${fontFamily}`;
 
-        ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
-        const measuredWidth = Math.max(fontSize, ...lines.map((line) => ctx.measureText(line).width));
-        // 贴图只包住字形；排版锚点仍是画面中心，和 UGUI MiddleCenter 一致。
-        const padding = Math.ceil(fontSize * 0.18);
-        const width = Math.ceil(measuredWidth + padding * 2);
-        const height = Math.min(540, Math.ceil(lines.length * lineHeight + padding * 2));
+        const lineWidths = richLines.map((runs) => {
+            let w = 0;
+            for (const run of runs) {
+                ctx.font = runFont(run);
+                w += ctx.measureText(run.text).width;
+            }
+            return w;
+        });
+        const measuredWidth = Math.max(fontSize, ...lineWidths);
+        // 贴图只包住字形；留足 0.35× padding 避免超界斜体/上标裁切，高度放宽至 2048。
+        const padding = Math.ceil(fontSize * 0.35);
+        const width = Math.min(4096, Math.ceil(measuredWidth + padding * 2));
+        const height = Math.min(2048, Math.ceil(Math.max(1, richLines.length) * lineHeight + padding * 2));
         canvas.width = width;
         canvas.height = height;
 
-        ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
         ctx.clearRect(0, 0, width, height);
-        ctx.fillStyle = '#ffffff';
         // 原版 TextAnchor.MiddleCenter / HorizontalWrapMode.Overflow，
-        // 不跟随事件 textAlign 左右移动。
-        ctx.textAlign = 'center';
+        // 整行水平居中后按 rich text run 从左到右绘制。
+        ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        const centerYOffset = (height - lines.length * lineHeight) / 2;
-        lines.forEach((line, index) => {
-            ctx.fillText(line, width / 2, centerYOffset + lineHeight * (index + 0.5));
+        const centerYOffset = (height - richLines.length * lineHeight) / 2;
+        richLines.forEach((runs, index) => {
+            const y = centerYOffset + lineHeight * (index + 0.5);
+            let x = (width - lineWidths[index]) / 2;
+            for (const run of runs) {
+                ctx.font = runFont(run);
+                ctx.fillStyle = run.color;
+                ctx.fillText(run.text, x, y);
+                x += ctx.measureText(run.text).width;
+            }
         });
+        if (deco.ownedTextTexture) {
+            deco.ownedTextTexture.dispose();
+            deco.ownedTextTexture = null;
+        }
         const texture = new CanvasTexture(canvas);
         texture.colorSpace = SRGBColorSpace;
+        deco.ownedTextTexture = texture;
         deco.setupVisual(texture);
         return true;
     }
@@ -2649,46 +3252,91 @@ export class DecorationManager {
     private attachPlanetTrail(deco: DecorationInstance, colorStr: string | undefined): void {
         const [hex] = parseDecoColor(colorStr, 'ffffff');
         const color = new Color(hex);
+        const trailParent = (this._backgroundPassEnabled && this.isBackgroundDeco(deco))
+            ? this.backgroundGroup
+            : this.container;
         if (deco.planetTrail) {
             deco.setPlanetTrailColor(color);
+            if (deco.planetTrail.mesh.parent !== trailParent) trailParent.add(deco.planetTrail.mesh);
             return;
         }
-        deco.initPlanetTrail(color, this.container);
+        deco.initPlanetTrail(color, trailParent);
     }
 
     private setupObjectVisual(deco: DecorationInstance, event: any): boolean {
         const g = new Group();
-        const objType = event.objectType || 'Planet';
+        const objType = normalizeObjectType(event.objectType);
         if (objType === 'Planet') {
             // planetColorType 是【预设】（DefaultRed/DefaultBlue/
             // Gold/Overseer），非 Custom 时本体/拖尾颜色来自预设而非 planetColor。
-            // 本体 = 0.44 单位的行星贴图四边形：
-            //   DefaultRed/DefaultBlue → 对应贴图、不染色；其余（含 Custom）→ 红贴图 × planetColor。
-            const pType = event.planetColorType as string | undefined;
+            // 官方尺寸：星球直径 0.7 * sizeScale，光晕直径 1.98 * sizeScale (DecorationView.cs)。
+            const pType = (event.planetColorType as string | undefined) || 'DefaultRed';
             const preset = planetPresetColor(pType);
             const isPresetTex = pType === 'DefaultRed' || pType === 'DefaultBlue';
+            deco.objIsRainbowPlanet = pType === 'Rainbow';
             const bodyColorHex = preset ?? event.planetColor ?? event.color ?? '#ffffff';
-            // 贴图是 11 帧横排 sprite sheet：必须配成单帧采样（否则整条 11 个球压成方块）
-            const bodyTex = configurePlanetTexture(getPlanetTexture(pType));
+            const [bodyRgb, bodyAlpha] = parseDecoColor(bodyColorHex, 'ffffff');
+            // 贴图是 11 帧横排 sprite sheet：DefaultRed/Blue 用各自原图不染色；其余用白色底图染色。
+            const rawTex = isPresetTex ? getPlanetTexture(pType) : getWhitePlanetTexture();
+            const bodyTex = configurePlanetTexture(rawTex);
             applyPlanetFrame(bodyTex, performance.now() * 0.001);
             deco.objPlanetTex = bodyTex;
-            // planetColor 可能是 #RRGGBBAA / 数字 / 数组；THREE.Color 不吃 8 位
-            // alpha 字符串，会报 Invalid hex 并变成黑/白。统一先拆出 RGB。
-            const [bodyRgb] = parseDecoColor(bodyColorHex, 'ffffff');
+            // 星球物体透明度来自 planetColor alpha（不乘 trackOpacity，DecorationTimeline.cs:309）。
+            deco.objPlanetAlpha = isPresetTex ? 1 : bodyAlpha;
+            const sizeScale = this.decorationSizeScale || 1;
+            const bodyDiameter = 0.7 * sizeScale;
+            const glowDiameter = 1.98 * sizeScale;
+
+            let glowHex = bodyRgb;
+            let glowAlpha = 0.4;
+            if (pType === 'DefaultRed') { glowHex = '#ff0000'; glowAlpha = 0.4; }
+            else if (pType === 'DefaultBlue') { glowHex = '#0000ff'; glowAlpha = 0.4; }
+            else if (pType === 'Gold') { glowHex = '#ffe601'; glowAlpha = 0.5019608; }
+            else if (pType === 'Overseer') { glowHex = '#00fffd'; glowAlpha = 0.4; }
+
+            const glowMat = new MeshBasicMaterial({
+                map: getSoftGlowTexture(),
+                color: new Color(glowHex),
+                transparent: true,
+                opacity: glowAlpha * deco.objPlanetAlpha,
+                blending: AdditiveBlending,
+                side: DoubleSide,
+                depthWrite: false,
+            });
+            deco.applyStencilMaskTest(glowMat);
+            const glow = new Mesh(new PlaneGeometry(glowDiameter, glowDiameter), glowMat);
+            glow.name = 'planetGlow';
+            glow.position.set(0, 0, -0.002);
+            g.add(glow);
+
             const mat = new MeshBasicMaterial({
                 map: bodyTex,
                 color: new Color(isPresetTex ? '#ffffff' : bodyRgb),
                 transparent: true,
+                opacity: deco.objPlanetAlpha,
                 side: DoubleSide,
                 depthWrite: false,
             });
-            const body = new Mesh(new PlaneGeometry(PLANET_SPRITE_SIZE, PLANET_SPRITE_SIZE), mat);
+            deco.applyStencilMaskTest(mat);
+            const body = new Mesh(new PlaneGeometry(bodyDiameter, bodyDiameter), mat);
             body.name = 'planetBody';
             g.add(body);
+            if (!isPresetTex) {
+                void ensureWhitePlanetTexture().then((whiteTex) => {
+                    if (deco.objPlanetTex !== whiteTex && mat.map !== whiteTex) {
+                        configurePlanetTexture(whiteTex);
+                        applyPlanetFrame(whiteTex, this.currentTime || 0);
+                        mat.map = whiteTex;
+                        mat.needsUpdate = true;
+                        deco.objPlanetTex = whiteTex;
+                    }
+                });
+            }
             // 与玩家相同的拖尾 ribbon；拖尾颜色同预设优先，否则 planetTailColor/planetColor
             this.attachPlanetTrail(deco, preset ?? event.planetTailColor ?? event.planetColor ?? event.color);
         } else if (objType === 'Floor') {
-            const trackAngle = event.trackAngle ?? 0;
+            const trackAngle = event.trackAngle ?? 180;
+            deco.objTrackAngle = trackAngle;
             const angle0 = -180;
             const angle1 = 180 - trackAngle;
             const isMidspin = event.trackType === 'Midspin' || event.trackType === 'midspin';
@@ -2709,28 +3357,30 @@ export class DecorationManager {
                     this.floorGeoCache.set(geoKey, tpl);
                 }
             }
-            const trackOpacity = event.trackOpacity !== undefined ? Number(event.trackOpacity) / 100 : 1;
+            const trackOpacity = (event.trackOpacity !== undefined && event.trackOpacity !== null && Number.isFinite(Number(event.trackOpacity)))
+                ? Number(event.trackOpacity) / 100
+                : ((deco.config.opacity ?? 100) / 100);
             if (tpl) {
-                const trackColor = event.trackColor;
-                // 官方 AddObject 的副色字段是 secondaryTrackColor；trackColor2 是 SetObject 的内部名。
-                // 之前只读 trackColor2 → 副色永远回落到主色（Stripes/Glow/Switch/Blink 全错）。
-                const trackColor2 = event.secondaryTrackColor || event.trackColor2 || trackColor;
+                const trackColor = event.trackColor ?? 'debb7b';
+                // 官方 AddObject 默认主色 debb7b、副色 ffffff (ObjectFloors.cs:191-192)
+                const trackColor2 = event.secondaryTrackColor || event.trackColor2 || 'ffffff';
                 deco.objMask = tpl.mask;
-                deco.objColor1 = new Color(parseDecoColor(trackColor, 'ffffff')[0]);
+                deco.objColor1 = new Color(parseDecoColor(trackColor, 'debb7b')[0]);
                 deco.objColor2 = new Color(parseDecoColor(trackColor2, 'ffffff')[0]);
                 deco.objColorType = String(event.trackColorType || 'Single');
                 deco.objTrackStyle = String(event.trackStyle || 'Standard');
-                deco.objColorPulse = String(event.trackColorPulse || 'None');
-                deco.objColorAnimDuration = event.trackColorAnimDuration ?? 2;
+                deco.objColorPulse = 'None';
+                deco.objColorAnimDuration = (event.trackColorAnimDuration ?? 2) / this.songPitch;
                 deco.objColorPulseLength = event.trackPulseLength ?? 10;
-                // AddObject(Floor) 没有 opacity 字段，整体透明度来自 trackOpacity
-                // （官方 scrDecoration: num = trackOpacity/100）。之前创建时被忽略。
-                if (event.trackOpacity !== undefined && Number.isFinite(trackOpacity)) {
-                    deco.config.trackOpacity = Number(event.trackOpacity);
-                    deco.currentOpacity = ((deco.config.opacity ?? 100) / 100) * trackOpacity;
-                }
+                // AddObject(Floor) 没有 opacity 字段，整体透明度直接来自 trackOpacity（避免二次相乘）
+                deco.config.trackOpacity = trackOpacity * 100;
+                deco.config.opacity = trackOpacity * 100;
+                deco.currentOpacity = trackOpacity;
 
-                if (USE_OBJECT_FLOOR_BATCH) {
+                const canUseBatch = USE_OBJECT_FLOOR_BATCH
+                    && deco.config.maskingType === MaskingType.None
+                    && deco.config.blendMode === DecorationBlendMode.None;
+                if (canUseBatch) {
                     // 实例化：只登记几何定义；每帧由批次写实例矩阵/填充/描边/透明度。
                     deco.objGeoKey = geoKey;
                     deco.objTpl = tpl;
@@ -2742,70 +3392,77 @@ export class DecorationManager {
                     geometry.setAttribute('position', new BufferAttribute(tpl.positions, 3));
                     const colorArray = new Float32Array(tpl.vertexCount * 3);
                     geometry.setAttribute('color', new BufferAttribute(colorArray, 3));
-                    // 材质是 MeshBasicMaterial（不受光）→ 法线完全用不到。
-                    // 上万块 Object(Floor) 每块都算一遍 computeVertexNormals 是纯浪费（加载卡顿来源）。
                     const mat = new MeshBasicMaterial({ vertexColors: true, transparent: trackOpacity < 1, opacity: trackOpacity, side: DoubleSide });
+                    deco.applyStencilMaskTest(mat);
                     const tileMesh = new Mesh(geometry, mat);
-                    // SetFloorColor：颜色是带 duration/ease 的 tween。保留 mask + 顶点色缓冲，
-                    // SetObject 颜色 keyframe 每帧调 applyObjectFloorColors 重算。
                     deco.objTileMesh = tileMesh;
                     this.applyObjectFloorColors(deco);
                     g.add(tileMesh);
                 }
             }
 
-            // Track icon overlay using PNG sprites (matching ADOFAI CustomFloorIcon)
+            // topGlow：trackGlowEnabled / trackGlowColor (ObjectFloors.cs:120, scrObjectDecoration.cs:315)
+            const glowOn = isEnabled(event.trackGlowEnabled);
+            deco.objGlowEnabled = glowOn;
+            if (glowOn) {
+                const [glowRgb, glowAlpha] = parseDecoColor(event.trackGlowColor, 'ffffff');
+                deco.objGlowColor.set(glowRgb);
+                deco.objGlowAlpha = glowAlpha;
+                const glowMat = new MeshBasicMaterial({
+                    map: getSoftGlowTexture(),
+                    color: new Color(glowRgb),
+                    transparent: true,
+                    opacity: glowAlpha * 0.8 * trackOpacity * deco.objColorOpacity,
+                    blending: AdditiveBlending,
+                    side: DoubleSide,
+                    depthWrite: false,
+                });
+                deco.applyStencilMaskTest(glowMat);
+                const floorGlow = new Mesh(new PlaneGeometry(1.4, 1.4), glowMat);
+                floorGlow.name = 'floorGlow';
+                floorGlow.position.set(0, 0, -0.002);
+                g.add(floorGlow);
+            }
+
+            // Track icon overlay using world-space Mesh (ObjectFloors.cs:372: Angle = -deg * PI / 180)
             const trackIcon = event.trackIcon;
             if (trackIcon && trackIcon !== 'None') {
-                // SetFloorIcon：图标“类型”由事件决定（CustomFloorIcon），但**贴图变体
-                // 与旋转角度由地板的 swirl 逻辑算**（UpdateIconSprite 用
-                // entry/exit angle + isCCW）。复刻就是普通砖的 getTwirlTexture +
-                // getFloorIconAngle —— 通过 Player 注入的 provider 拿同一份结果。
-                const floorIdx = deco.config.floor;
-                const twirlInfo = (trackIcon === 'Swirl' && floorIdx !== undefined && this.tileTwirlIconInfoProvider)
-                    ? this.tileTwirlIconInfoProvider(floorIdx)
-                    : null;
-                const texType: IconType | null = twirlInfo
-                    ? twirlInfo.texture
-                    : getIconTextureForCustomFloor(trackIcon);
+                const redSwirl = isEnabled(event.trackRedSwirl);
+                const texType = getIconTextureForCustomFloor(trackIcon, redSwirl);
                 if (texType) {
-                    let iconAngle = twirlInfo ? twirlInfo.angle : 0;
                     const tex = getIconTexture(texType);
-                    const sprite = createIconSprite(tex, trackOpacity, 0.44);
-                    sprite.position.set(0, 0, 0.005);
-                    // SetFloorIconAngle：事件给了角度就直接用（覆盖默认朝向）
+                    const iconMat = new MeshBasicMaterial({
+                        map: tex,
+                        transparent: true,
+                        opacity: trackOpacity * deco.objColorOpacity,
+                        side: DoubleSide,
+                        depthWrite: false,
+                    });
+                    deco.applyStencilMaskTest(iconMat);
+                    const iconMesh = new Mesh(new PlaneGeometry(0.44, 0.44), iconMat);
+                    iconMesh.position.set(0, 0, 0.005);
+                    let iconAngle = 0;
                     if (event.trackIconAngle !== undefined && event.trackIconAngle !== null) {
-                        iconAngle = Number(event.trackIconAngle) * Math.PI / 180;
+                        const ang = Number(event.trackIconAngle);
+                        deco.objTrackIconAngle = ang;
+                        iconAngle = ang * Math.PI / 180;
+                    } else {
+                        deco.objTrackIconAngle = undefined;
                     }
-                    // 注意符号：普通砖的图标角度由 instanced.frag 里 `iconAngle = -vFloorIconAngle`
-                    // 取负后再旋转；Sprite 的 material.rotation 是直接旋转，所以这里同样取负，
-                    // 才能和普通轨道朝向一致（图标角度取负，等于 SetIconAngle(-angle) 的语义）。
-                    //
-                    // 另外 Object(Floor) 的轨道网格是用**固定局部角**建的
-                    // （createTrackMesh(-180, 180 - trackAngle)），它的"前进方向"与普通砖
-                    // 的世界朝向约定差 90°；Sprite 又在屏幕空间，所以还要补一个 +90°（向左）,
-                    // 图标才和普通砖同向。
-                    // 彻底做法是让 Object(Floor) 的图标也走砖块那套图标渲染（见 ObjectFloorBatch），
-                    // 而不是用屏幕空间 Sprite —— 那是后续要补的。
-                    (sprite.material as SpriteMaterial).rotation = -iconAngle + Math.PI / 2;
-                    // SetFloorIconFlipped
+                    iconMesh.rotation.z = -iconAngle;
                     if (isEnabled(event.trackIconFlipped)) {
-                        sprite.scale.x = -Math.abs(sprite.scale.x);
+                        iconMesh.scale.x = -Math.abs(iconMesh.scale.x);
                     }
-                    // SetFloorRedSwirl / SetFloorGraySetSpeedIcon → 图标染色
-                    if (isEnabled(event.trackRedSwirl)) {
-                        (sprite.material as SpriteMaterial).color = new Color(0xff4444);
-                    } else if (isEnabled(event.trackGraySetSpeedIcon)) {
-                        (sprite.material as SpriteMaterial).color = new Color(0x9a9a9a);
+                    if ((trackIcon === 'Rabbit' || trackIcon === 'DoubleRabbit' || trackIcon === 'Snail' || trackIcon === 'DoubleSnail')
+                        && isEnabled(event.trackGraySetSpeedIcon)) {
+                        iconMat.color.setHex(0x9a9a9a);
                     }
-                    g.add(sprite);
-                    deco.iconSprite = sprite;
+                    g.add(iconMesh);
+                    deco.iconSprite = iconMesh;
                 }
             }
         } else if (objType === 'PlayerBubble') {
-            const mat = new MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.3 });
-            const bubble = new Mesh(new CircleGeometry(0.3, 16), mat);
-            g.add(bubble);
+            // 官方仅与玩家气泡玩法相关，自动播放不渲染假白圈 (DecorationTimeline.cs:235)。
         }
         deco.objectGroup = g;
         deco.visualGroup.add(g);
@@ -2822,9 +3479,10 @@ export class DecorationManager {
             return;
         }
         const reqId = ++deco.textureRequestId;
+        const smooth = deco.config.imageSmoothing !== false;
         this.textures.request(filename, url, tex => {
             if (deco.textureRequestId !== reqId) return;
-            this.applyTextureOptions(filename, tex);
+            this.applyTextureOptions(tex, smooth);
             // 粒子贴图/图片重新导入时，清掉可能残留的 plane，再重建粒子网格。
             deco.clearVisual();
             if (deco.particles) {
@@ -2832,7 +3490,7 @@ export class DecorationManager {
                 deco.particles = null;
             }
             this.createParticleSystem(deco, event, tex);
-        });
+        }, this.findImageBlob(filename));
     }
 
     private parseVelocity(v: any): [[number, number], [number, number]] {
@@ -2855,16 +3513,20 @@ export class DecorationManager {
             arcMode: event.arcMode || 'Random',
             emissionRate: this.parseVec2(event.emissionRate, [10, 10]),
             particleLifetime: this.parseVec2(event.particleLifetime, [1, 2]),
-            particleSize: this.parseVec2(event.particleSize, [1, 1]),
+            particleSize: this.parseVec2(event.particleSize, [100, 100]),
             velocity: this.parseVelocity(event.velocity),
             velocityLimitOverLifetime: this.parseVec2(event.velocityLimitOverLifetime, [0, 0]),
-            sizeOverLifetime: this.parseVec2(event.sizeOverLifetime, [1, 1]),
+            sizeOverLifetime: isFieldEnabled(event, 'sizeOverLifetime')
+                ? this.parseVec2(event.sizeOverLifetime, [100, 100])
+                : [100, 100],
+            color: event.color,
             colorOverLifetime: event.colorOverLifetime,
+            colorOverLifetimeEnabled: isFieldEnabled(event, 'colorOverLifetime'),
             startRotation: this.parseVec2(event.startRotation, [0, 0]),
             rotationOverTime: this.parseVec2(event.rotationOverTime, [0, 0]),
             randomTextureTiling: this.parseVec2(event.randomTextureTiling, [1, 1]),
             maxParticles: event.maxParticles ?? 100,
-            loop: isEnabled(event.loop),
+            loop: isEnabled(event.loop, true),
             playDuration: event.playDuration ?? 5,
             simulationSpeed: event.simulationSpeed ?? 100,
             randomSeed: event.randomSeed ?? 0,
@@ -2873,25 +3535,22 @@ export class DecorationManager {
             tileSize: this.tileSize,
             // 粒子 mesh 位于装饰 transform 下，缩放由父级统一应用，不能重复乘相机倍率。
             camScaleMultiplier: 1,
+            decorationSizeScale: this.decorationSizeScale,
+            blending: getBlendMode(deco.config.blendMode) as Blending,
         };
-        const sys = new ParticleDecorationSystem(deco.visualGroup, cfg, tex);
+        const worldParent = this.isBackgroundDeco(deco) ? this.backgroundGroup : this.container;
+        const sys = new ParticleDecorationSystem(deco.visualGroup, cfg, tex, worldParent);
         deco.particles = sys;
         if (deco.config.visible === false) sys.setVisible(false);
     }
 
     /**
-     * 纹理按需生成 mipmap（+33% 显存）：只有显式开启 imageSmoothing 的消费者才付这笔成本。
+     * 纹理按需生成 mipmap（+33% 显存）：只有开启 imageSmoothing 的消费者才付这笔成本。
      * 必须在纹理首次上传前决定。
      */
-    private applyTextureOptions(filename: string, tex: Texture): void {
+    private applyTextureOptions(tex: Texture, smooth: boolean = true): void {
         // 与 WebADOFAI 一致：imageSmoothing=true → Linear，false → Nearest（mag/min 都是）。
         // 默认 true；只有明确写了 false 的消费者才用 Nearest（像素风不应被插值糊掉）。
-        // 也不生成 mipmap：原版就是直接采样，mipmap 会让缩小后的图偏糊、和原版观感不一致。
-        const smooth = !this.decoList.some(
-            d => d.config.decorationImage === filename && d.config.imageSmoothing === false);
-        // 只取 WAD 的**过滤选择**（smoothing→Linear / 否则 Nearest），
-        // 但保留我们原有的 mipmap：大图（被压到 2048）再缩小很多时，
-        // 没有 mipmap 会明显闪烁/锯齿 —— 那才是"看起来变怪"的主因。
         tex.generateMipmaps = smooth;
         tex.minFilter = smooth ? LinearMipMapLinearFilter : NearestFilter;
         tex.magFilter = smooth ? LinearFilter : NearestFilter;
@@ -2925,11 +3584,11 @@ export class DecorationManager {
         // 平铺时不做 alpha 裁剪（原版同）；否则分析一次并让 UV 只落在内容区。
         // 标准材质（Mesh/Sprite 路径）会应用 texture.offset/repeat；
         // 实例化路径用批次 uniform（见 DecorationInstancedRenderer）。
-        if (!needRepeat) {
-            // 只分析（结果缓存），应用由 USE_ALPHA_CROP 控制。
+        if (!needRepeat && USE_ALPHA_CROP) {
+            // 只在开启 USE_ALPHA_CROP 时才做主线程像素读回分析，避免无谓的画布扫描。
             this.analyzeAlphaCrop(tex);
             const crop = (tex.userData as any)?.alphaCrop;
-            if (USE_ALPHA_CROP && crop) {
+            if (crop) {
                 // 标准材质路径（Mesh/Sprite）靠 texture.offset/repeat 收窄 UV；
                 // 实例化路径用自己的 uUvOffset/uUvRepeat uniform（自定义着色器忽略 texture.offset）。
                 tex.offset.set(crop.uvOffsetX, crop.uvOffsetY);
@@ -2978,56 +3637,91 @@ export class DecorationManager {
         const h = bottom - top + 1;
         if (w >= n && h >= m) return;   // 没有透明边距
         const sx = w / n, sy = h / m;
+        // ImageBitmap 在解码时已经做过 flipY（tex.flipY === false），此时行 y=0 对应纹理底边 v=0；
+        // 普通 <img>（tex.flipY === true）行 y=0 对应纹理顶边 v=1。
+        const isBottomUp = tex.flipY === false;
         ud.alphaCrop = {
             uvOffsetX: left / n,
-            uvOffsetY: (m - bottom - 1) / m,
+            uvOffsetY: isBottomUp ? (top / m) : ((m - bottom - 1) / m),
             uvRepeatX: sx,
             uvRepeatY: sy,
             scaleX: sx,
             scaleY: sy,
             offsetX: (left + w / 2) / n - 0.5,
-            offsetY: 0.5 - (top + h / 2) / m,
+            offsetY: isBottomUp ? ((top + h / 2) / m - 0.5) : (0.5 - (top + h / 2) / m),
         };
     }
 
     private loadDecoTexture(filename: string, deco: DecorationInstance): boolean {
         const key = this.decoTextureKey(deco, filename);
         const cached = this.textures.get(key);
-        if (cached) { this.configureTextureRepeat(cached, deco); deco.setupVisual(cached); return true; }
+        if (cached) {
+            this.configureTextureRepeat(cached, deco);
+            deco.setupVisual(cached);
+            deco.setCulledVisible((deco as any)._culledVisible ?? true);
+            deco.syncInstance();
+            return true;
+        }
 
         const url = this.findImageUrl(filename);
         if (!url) { deco.setupVisual(this.textures.transparent); return true; }
 
         const reqId = ++deco.textureRequestId;
+        const smooth = deco.config.imageSmoothing !== false;
         this.textures.request(key, url, tex => {
             if (deco.textureRequestId !== reqId) return;   // 已过期：丢弃
-            this.applyTextureOptions(filename, tex);
+            this.applyTextureOptions(tex, smooth);
             this.configureTextureRepeat(tex, deco);
             deco.setupVisual(tex);
+            deco.setCulledVisible((deco as any)._culledVisible ?? true);
             deco.syncInstance();
+            this._editorDirty = true;
             this.instancedRenderer.flush();
-        });
+        }, this.findImageBlob(filename));
         return true;
     }
 
-    private findImageUrl(filename: string): string | undefined {
-        let u = this.customImages.get(filename);
-        if (u) return u;
-        const base = filename.split(/[/\\]/).pop()!;
-        u = this.customImages.get(base);
-        if (u) return u;
-        // 兜底后缀匹配：候选可能多个（同名文件散布子目录），取确定性最优——
-        // 路径段最少（越接近根）优先，其次字典序，避免依赖 Map 插入顺序。
+    private findImageKey(filename: string): string | undefined {
+        if (!filename) return undefined;
+        if (this.customImages.has(filename)) return filename;
+        const norm = filename.replace(/\\/g, '/');
+        if (norm !== filename && this.customImages.has(norm)) return norm;
+        const base = norm.split('/').pop()!;
+        if (this.customImages.has(base)) return base;
+
+        // 兜底后缀 + 大小写不敏感匹配：候选可能多个，取路径段最少且字典序最小者
+        const normLower = norm.toLowerCase();
+        const baseLower = base.toLowerCase();
         let bestK: string | null = null;
+        let bestTier = 3;
         for (const k of this.customImages.keys()) {
-            if (!(k.endsWith(filename) || filename.endsWith(k) || k.endsWith('/' + base))) continue;
-            if (bestK === null
-                || k.split(/[/\\]/).length < bestK.split(/[/\\]/).length
-                || (k.split(/[/\\]/).length === bestK.split(/[/\\]/).length && k.toLowerCase() < bestK.toLowerCase())) {
+            const kn = k.replace(/\\/g, '/');
+            const kl = kn.toLowerCase();
+            let tier = 3;
+            if (kn === norm || kl === normLower) tier = 0;
+            else if (kn.endsWith('/' + norm) || kl.endsWith('/' + normLower) || normLower.endsWith('/' + kl)) tier = 1;
+            else if (kl === baseLower || kl.endsWith('/' + baseLower)) tier = 2;
+            else continue;
+
+            if (tier > bestTier) continue;
+            const depth = kn.split('/').length;
+            const bestDepth = bestK ? bestK.replace(/\\/g, '/').split('/').length : Infinity;
+            if (bestK === null || tier < bestTier || depth < bestDepth || (depth === bestDepth && kl < bestK.toLowerCase())) {
                 bestK = k;
+                bestTier = tier;
             }
         }
-        return bestK !== null ? this.customImages.get(bestK) : undefined;
+        return bestK ?? undefined;
+    }
+
+    private findImageUrl(filename: string): string | undefined {
+        const k = this.findImageKey(filename);
+        return k !== undefined ? this.customImages.get(k) : undefined;
+    }
+
+    private findImageBlob(filename: string): Blob | undefined {
+        const k = this.findImageKey(filename);
+        return k !== undefined ? this.customImageBlobs.get(k) : undefined;
     }
 
     /**
@@ -3071,12 +3765,10 @@ export class DecorationManager {
         } else {
             this._dynamicDecos.push(deco);
         }
-        if (deco.config.tag) {
-            const tags = deco.config.tag.split(/\s+/).filter(Boolean);
-            for (const t of tags) {
-                if (!this.taggedDecorations.has(t)) this.taggedDecorations.set(t, []);
-                this.taggedDecorations.get(t)!.push(deco);
-            }
+        const tags = parseDecoTags(deco.config.tag);
+        for (const t of tags) {
+            if (!this.taggedDecorations.has(t)) this.taggedDecorations.set(t, []);
+            this.taggedDecorations.get(t)!.push(deco);
         }
         deco.container.visible = deco.config.visible ?? true;
 
@@ -3265,6 +3957,7 @@ export class DecorationManager {
         if (patch.depth !== undefined && Number.isFinite(patch.depth)) {
             c.depth = patch.depth;
             setBoth('depth', patch.depth);
+            this.syncDecorationParent(d);
         }
         if (patch.opacity !== undefined && Number.isFinite(patch.opacity)) {
             c.opacity = patch.opacity;
@@ -3306,35 +3999,31 @@ export class DecorationManager {
     }
 
     /**
-     * stencil ref 分配（对齐 WAD 的 stencilRefForMaskingTarget）：
-     * 按 key 去重后**顺序**分配 1..254。原来的哈希实现会碰撞 —— 两个不同的遮罩
-     * 拿到同一个 ref 就会互相串（本该被遮掉的露出来 / 反之）。
+     * stencil bitmask 分配：每组唯一的 mask 深度区间分配 1 个 bit (1 << 0..7)，
+     * 多个重叠 mask 各自只写自己的 bit，目标通过 stencilFuncMask 按位 OR 测试并集。
      */
     private maskStencilRefs: Map<string, number> = new Map();
-    public stencilRefFor(key: string): number {
+    public stencilBitFor(key: string): number {
         const k = (key || '').trim() || NO_TAG_MASK;
         const hit = this.maskStencilRefs.get(k);
         if (hit != null) return hit;
-        const ref = (this.maskStencilRefs.size % 254) + 1;
-        this.maskStencilRefs.set(k, ref);
-        return ref;
+        const slot = this.maskStencilRefs.size % 8;
+        const bit = 1 << slot;
+        this.maskStencilRefs.set(k, bit);
+        return bit;
     }
 
     // ── 遮罩注册表（官方 SpriteAlphaMaskUtils.RefreshMaskCache 的等价物） ──
     /** 当前所有 `maskingType === Mask` 的装饰。 */
     private _maskDecos: DecorationInstance[] = [];
     private _maskRegistryDirty = true;
-    /**
-     * 新 Mask 或 mask 属性变化后，被遮罩装饰的 stencil 材质需要重挂。
-     * 仅重建 registry 不够：目标先于 Mask 创建时，它的材质在 setup 阶段
-     * 拿不到 ref，会绕过 stencil 全屏显示（“遮罩外的装饰不该出现却出现”）。
-     */
     private _maskTargetsDirty = false;
+    private _crossLayerMaskProxies: DecorationInstance[] = [];
 
     /** 装饰创建/销毁/改 maskingType 后调用，下一帧解析时重建。 */
     public markMaskRegistryDirty(): void { this._maskRegistryDirty = true; }
 
-    /** Mask 的 visible/opacity 导致 activeSelf 变化时，必须让所有目标重挂 stencil。 */
+    /** Mask 的 visible 变化时，必须让所有目标重挂 stencil。 */
     public notifyMaskStateChanged(): void {
         this._maskRegistryDirty = true;
         this._maskTargetsDirty = true;
@@ -3343,17 +4032,79 @@ export class DecorationManager {
     /** 标记需要重挂所有 mask/被遮罩装饰的材质。 */
     public markMaskTargetsDirty(): void { this._maskTargetsDirty = true; }
 
-    /** 在装饰集合稳定后重挂 mask 材质（避免创建顺序影响 stencil ref）。 */
+    private maskAffectsDepth(mask: DecorationInstance, depth: number): boolean {
+        if (!mask.config.useMaskingDepth) return true;
+        const f = Math.min(mask.config.maskingFrontDepth ?? 0, mask.config.maskingBackDepth ?? 0);
+        const b = Math.max(mask.config.maskingFrontDepth ?? 0, mask.config.maskingBackDepth ?? 0);
+        return depth >= f && depth <= b;
+    }
+
+    public minTargetROForMask(mask: DecorationInstance): number {
+        let minRO = mask.depthZ()[1];
+        for (const d of this.decoList) {
+            const mt = d.config.maskingType;
+            if (mt !== MaskingType.VisibleInsideMask && mt !== MaskingType.VisibleOutsideMask) continue;
+            if (!this.maskAffectsDepth(mask, d.config.depth ?? 0)) continue;
+            const ro = d.depthZ()[1];
+            if (ro < minRO) minRO = ro;
+        }
+        return minRO;
+    }
+
+    /** 在装饰集合稳定后重挂 mask 材质（避免创建顺序影响 stencil bit / renderOrder）。 */
     public flushMaskTargets(): void {
         if (!this._maskTargetsDirty) return;
         this._maskTargetsDirty = false;
         this.markMaskRegistryDirty();
+        this.ensureMaskRegistry();
+        this._crossLayerMaskProxies = [];
+
         for (const d of this.decoList) {
             const mt = d.config.maskingType;
             if (mt !== MaskingType.Mask
                 && mt !== MaskingType.VisibleInsideMask
-                && mt !== MaskingType.VisibleOutsideMask) continue;
+                && mt !== MaskingType.VisibleOutsideMask) {
+                if (d._crossLayerProxy) {
+                    d._crossLayerProxy.removeFromParent();
+                    d._crossLayerProxy = null;
+                }
+                continue;
+            }
             this.applyMaskTo(d);
+
+            // 跨层遮罩同步：当开启 backgroundPass 时，如果 Mask 与目标分处 depth>=0 和 depth<0，
+            // 在目标所在层挂一个仅写 stencil 的轻量代理 mesh，确保跨层遮罩不因清 stencil 失效。
+            if (mt === MaskingType.Mask && d.mesh && d.isMaskActive() && this._backgroundPassEnabled) {
+                const maskInBg = this.isBackgroundDeco(d);
+                let oppositeMinRO = Infinity;
+                for (const t of this.decoList) {
+                    const tmt = t.config.maskingType;
+                    if (tmt !== MaskingType.VisibleInsideMask && tmt !== MaskingType.VisibleOutsideMask) continue;
+                    if (this.isBackgroundDeco(t) === maskInBg) continue;
+                    if (!this.maskAffectsDepth(d, t.config.depth ?? 0)) continue;
+                    const tro = t.depthZ()[1];
+                    if (tro < oppositeMinRO) oppositeMinRO = tro;
+                }
+                if (oppositeMinRO < Infinity) {
+                    if (!d._crossLayerProxy || d._crossLayerProxy.material !== d.mesh.material) {
+                        if (d._crossLayerProxy) d._crossLayerProxy.removeFromParent();
+                        const proxy = new Mesh(d.mesh.geometry, d.mesh.material);
+                        proxy.matrixAutoUpdate = false;
+                        proxy.frustumCulled = false;
+                        d._crossLayerProxy = proxy;
+                    }
+                    d._crossLayerProxy.renderOrder = oppositeMinRO - 0.5;
+                    const targetParent = maskInBg ? this.container : this.backgroundGroup;
+                    if (d._crossLayerProxy.parent !== targetParent) targetParent.add(d._crossLayerProxy);
+                    this._crossLayerMaskProxies.push(d);
+                } else if (d._crossLayerProxy) {
+                    d._crossLayerProxy.removeFromParent();
+                    d._crossLayerProxy = null;
+                }
+            } else if (d._crossLayerProxy) {
+                d._crossLayerProxy.removeFromParent();
+                d._crossLayerProxy = null;
+            }
         }
     }
 
@@ -3364,39 +4115,21 @@ export class DecorationManager {
     }
 
     /**
-     * 被遮罩装饰所属的 mask 组 key —— 官方 Unity `SpriteMask` 语义：
-     * 遍历所有 Mask 装饰，取第一个满足下面条件的：
-     *   - mask 自身可见（官方 `activeSelf`）；
-     *   - mask 的 `useMaskingDepth` 区间（front/back 取 min/max）包含该装饰的 depth
-     *     （官方换算成 sorting order 区间 `frontSortingOrder = -frontDepth+1`、
-     *      `backSortingOrder = -backDepth`，被遮罩精灵按自己的 sorting order 落在区间内才受影响）；
-     *   - 若 mask 填了 `maskingTarget`（v15 alpha-RT 分支），还要它的 tag ∈ 该装饰自己的 tag 列表。
-     * **邻近（OBB 相交）由 stencil 本身保证**：mask 只在自己覆盖到的屏幕区域写入 ref。
-     * 找不到返回 ''（→ ref 0 → 官方语义：Inside 全隐 / Outside 全显）。
+     * 被遮罩装饰命中的所有 Mask bit 按位 OR（官方 Unity SpriteMask 语义）：
+     *   - mask 自身 visible 且包含该装饰 depth（ignore dead maskingTarget）；
+     *   - 返回所有命中 mask 的 bit 并集（0 = 未命中任何 mask → Inside 全隐 / Outside 全显）。
      */
-    public resolveMaskKeyFor(deco: DecorationInstance): string {
-        if (!MASKING_OFFICIAL_PAIRING) {
-            const legacy = (deco.config.maskingTarget || NO_TAG_MASK).trim() || NO_TAG_MASK;
-            return legacy;
-        }
+    public resolveMaskBitsFor(deco: DecorationInstance): number {
         const dep = deco.config.depth ?? 0;
         this.ensureMaskRegistry();
+        let bits = 0;
         for (const m of this._maskDecos) {
             if (m === deco) continue;
-            if (!m.isMaskActive()) continue;                 // 官方：activeSelf
-            if (m.config.useMaskingDepth) {                  // 官方：sorting order 区间
-                const f = Math.min(m.config.maskingFrontDepth ?? 0, m.config.maskingBackDepth ?? 0);
-                const b = Math.max(m.config.maskingFrontDepth ?? 0, m.config.maskingBackDepth ?? 0);
-                if (dep < f || dep > b) continue;
-            }
-            const target = (m.config.maskingTarget || '').trim();
-            if (target) {                                    // 仅 v15 alpha-RT 分支才按 tag 收窄
-                const tags = (deco.config.tag || '').split(/\s+/).filter(Boolean);
-                if (!tags.includes(target)) continue;
-            }
-            return maskRangeKey(target, m.config);
+            if (!m.isMaskActive()) continue;
+            if (!this.maskAffectsDepth(m, dep)) continue;
+            bits |= this.stencilBitFor(maskRangeKey('', m.config));
         }
-        return '';
+        return bits;
     }
 
     /** 是否存在可见、需要背景混合的装饰。 */
@@ -3460,7 +4193,7 @@ export class DecorationManager {
             const isBeat = (action.repeatType ?? 'Beat') === 'Beat';
             const repetitions = isBeat ? (action.repetitions ?? 0) : (action.floorCount ?? 0);
             const interval = isBeat ? (action.interval ?? 1) : -1;
-            const executeOnCurrentFloor = action.executeOnCurrentFloor ?? false;
+            const executeOnCurrentFloor = isEnabled(action.executeOnCurrentFloor, false);
             const gapLength = action.gapLength ?? 1;
             const tags = (action.tag ?? '').split(' ').filter((t: string) => t);
             for (const tag of tags) sub.set(tag, { repetitions, interval, executeOnCurrentFloor, gapLength });
@@ -3518,7 +4251,8 @@ export class DecorationManager {
             }
         }
 
-        const entries: { time: number; event: any }[] = [];
+        const entries: { time: number; event: any; hostFloor: number; seq: number }[] = [];
+        let seq = 0;
 
         byFloor.forEach((events, floor) => {
             const startTime = this.tileStartTimes[floor] || 0;
@@ -3527,53 +4261,60 @@ export class DecorationManager {
 
             // Sort by event id for stable ordering within same floor
             const sorted = [...events].sort((a, b) => (a.event.id ?? Infinity) - (b.event.id ?? Infinity));
-            const zeroOffsetEvents = sorted.filter(e => (e.angleOffset || 0) === 0);
 
             sorted.forEach(({ event, angleOffset: ao }) => {
-                let offset = (ao / 180) * secPerBeat;
-                // Micro-offset for multiple zero-angleOffset events (matching camera)
-                if (ao === 0 && zeroOffsetEvents.length > 1) {
-                    const order = zeroOffsetEvents.findIndex(e => e.event.id === event.id);
-                    offset += order * 0.0001;
-                }
-                entries.push({ time: startTime + offset, event });
+                const offset = (ao / 180) * secPerBeat;
+                entries.push({ time: startTime + offset, event, hostFloor: floor, seq: seq++ });
             });
         });
 
-        // Global sort by time, then by id for ties
+        // Global sort by time, then by id / stable seq for ties
         entries.sort((a, b) => {
             const dt = a.time - b.time;
-            return Math.abs(dt) < 0.0001
-                ? ((a.event.id ?? Infinity) - (b.event.id ?? Infinity))
-                : (dt > 0 ? 1 : -1);
+            if (Math.abs(dt) > 1e-6) return dt;
+            const idDiff = (a.event.id ?? Infinity) - (b.event.id ?? Infinity);
+            return idDiff !== 0 ? idDiff : (a.seq - b.seq);
         });
 
         this.decorationEventsTimeline = entries;
     }
 
-    public registerCustomImage(filename: string, url: string): void {
+    public registerCustomImage(filename: string, url: string, blob?: Blob, deferLoad: boolean = false): void {
+        const norm = filename.replace(/\\/g, '/');
         this.customImages.set(filename, url);
-        const base = filename.split(/[/\\]/).pop()!;
+        if (norm !== filename) this.customImages.set(norm, url);
+        if (blob) {
+            this.customImageBlobs.set(filename, blob);
+            if (norm !== filename) this.customImageBlobs.set(norm, blob);
+        }
+        const base = norm.split('/').pop()!;
         // basename 别名只允许"空位复用或同文件重注册"，不同文件不得借别名互相覆盖
         // （例：a/0.png 与 a/[Dynamic Decoration 1]/0.png 是两张不同的图）
-        if (base !== filename) {
+        if (base !== norm) {
             const cur = this.customImages.get(base);
-            if (cur === undefined || cur === url) this.customImages.set(base, url);
+            if (cur === undefined || cur === url) {
+                this.customImages.set(base, url);
+                if (blob) this.customImageBlobs.set(base, blob);
+            }
         }
-        // 同名图被重新导入/覆盖：让旧纹理失效
+        // 同名图被重新导入/覆盖：让旧纹理（含变体键）失效
         this.textures.invalidate(filename);
-        // 立刻触发所有用这张图的装饰重新取纹理 —— 每个装饰按自己的变体键
-        // （smoothing/tile）请求。**这一步不能省**：省了的话，等图注册的装饰会
-        // 永远停在"透明兜底"，表现为"该显示的装饰不出现（消失）"。
+        if (norm !== filename) this.textures.invalidate(norm);
+        if (base !== norm) this.textures.invalidate(base);
+
+        // 批量加载（ZIP/ilytx/fs）先登记资源，等全部注册完由 preloadTextures 统一受控解码
+        if (deferLoad) return;
+
+        // 立刻触发所有用这张图的装饰重新取纹理 —— 用解析出的 url 匹配，
+        // 修复文件夹上传（webkitRelativePath）、大小写/斜杠差异、缺扩展名导致的未刷新。
         for (const d of this.decoList) {
-            if (d.config.decorationImage !== filename) continue;
-            // AddParticle 只能用粒子系统/图集渲染；不能把整张粒子图当普通图片
-            // 贴到一个 plane 上。旧实现图片后导入时会走 loadDecoTexture，
-            // 导致 autoPlay:false 的粒子在开场直接显示整张 Bokeh/chick 图。
+            const img = d.config.decorationImage;
+            if (!img) continue;
+            if (img !== filename && img !== norm && this.findImageUrl(img) !== url) continue;
             if (d.config.decorationType === DecorationType.Particle) {
                 this.setupParticle(d, d.sourceEvent || d.originEvent || {});
             } else {
-                this.loadDecoTexture(filename, d);
+                this.loadDecoTexture(img, d);
             }
         }
         this.retryPending();
@@ -3592,34 +4333,65 @@ export class DecorationManager {
     }
 
     public async preloadTextures(): Promise<number> {
-        const filenames = new Set<string>();
-        this.decoList.forEach(d => { if (d.config.decorationImage) filenames.add(d.config.decorationImage); });
-        this.pendingDecorationEvents.forEach((e: any) => { if (e.decorationImage) filenames.add(e.decorationImage); });
-        if (filenames.size === 0) return 0;
-        // 触发加载（限并发在纹理仓内部）
-        const kick = (fn: string): void => {
-            const url = this.findImageUrl(fn);
-            if (url && !this.textures.has(fn)) {
-                this.textures.request(fn, url, tex => this.applyTextureOptions(fn, tex));
-            }
+        // 按实际使用到的变体键（imageSmoothing/tile）预加载，避免 raw key 与 decoTextureKey 不一致导致 2× 解码或漏命中
+        const jobs = new Map<string, { fn: string; smooth: boolean }>();
+        const addJob = (key: string, fn: string, smooth: boolean): void => {
+            if (!fn || jobs.has(key)) return;
+            jobs.set(key, { fn, smooth });
         };
-        for (const fn of filenames) kick(fn);
-        // 等待排空（轮询）
+
+        for (const d of this.decoList) {
+            const fn = d.config.decorationImage;
+            if (!fn) continue;
+            const key = d.config.decorationType === DecorationType.Particle ? fn : this.decoTextureKey(d, fn);
+            addJob(key, fn, d.config.imageSmoothing !== false);
+        }
+        for (const e of this.pendingDecorationEvents) {
+            const fn = e?.decorationImage;
+            if (typeof fn === 'string' && fn) addJob(fn, fn, isEnabled(e.imageSmoothing, true));
+        }
+        if (this._timelineManager) {
+            for (const d of this.decoList) {
+                if (!d.config.id) continue;
+                const kfs = this._timelineManager.getDiscreteKeyframes(`deco:${d.config.id}`, 'image');
+                if (!kfs) continue;
+                for (const kf of kfs) {
+                    const fn = typeof kf.value === 'string' ? kf.value : '';
+                    if (!fn) continue;
+                    const key = d.config.decorationType === DecorationType.Particle ? fn : this.decoTextureKey(d, fn);
+                    addJob(key, fn, d.config.imageSmoothing !== false);
+                }
+            }
+        }
+
+        if (jobs.size === 0) return 0;
+
+        for (const [key, { fn, smooth }] of jobs) {
+            const url = this.findImageUrl(fn);
+            if (url && !this.textures.has(key)) {
+                this.textures.request(key, url, tex => this.applyTextureOptions(tex, smooth), this.findImageBlob(fn));
+            }
+        }
+
+        // 等待排空（含重试计时器 pendingCount）
         while (this.textures.pendingCount > 0) {
             await new Promise(r => setTimeout(r, 16));
         }
-        // 排空后再补一次：确保每张图都落到缓存（含 NotFound 兜底）
-        for (const fn of filenames) kick(fn);
+
+        // 排空后补救所有仍停留在透明占位或未建粒子系统的装饰（buildDecorationsAsync 先于 ZIP 注册时必然命中这里）
         this.retryPending();
-        this.decoList.forEach(d => {
-            if (d.config.decorationImage && d.config.decorationType !== DecorationType.Particle) {
-                const tex = this.textures.get(this.decoTextureKey(d, d.config.decorationImage));
-                if (tex && !d.isInstanced && !d.sprite && !d.mesh) {
-                    this.configureTextureRepeat(tex, d);
-                    d.setupVisual(tex);
-                }
+        for (const d of this.decoList) {
+            const fn = d.config.decorationImage;
+            if (!fn) continue;
+            if (d.config.decorationType === DecorationType.Particle) {
+                if (!d.particles) this.setupParticle(d, d.sourceEvent || d.originEvent || {});
+                continue;
             }
-        });
+            if (d._usingTransparentPlaceholder || (!d.isInstanced && !d.sprite && !d.mesh)) {
+                this.loadDecoTexture(fn, d);
+            }
+        }
+        this._editorDirty = true;
         this.instancedRenderer.flush();
         return this.textures.loadedCount;
     }
@@ -3630,29 +4402,6 @@ export class DecorationManager {
         this._lastNow = now;
         this.currentTime = now;
         const camZ = cameraZoom;
-        // 粒子系统驱动（暂时禁用：PARTICLES_ENABLED=false）
-        for (const d of this.decoList) {
-            if (!PARTICLES_ENABLED || !d.particles) continue;
-            const vis = d.config.visible !== false;
-            d.particles.setVisible(vis);
-            if (vis) {
-                try {
-                    // autoPlay:false 的粒子必须等 SetParticle(start) / 显式触发；
-                    // 之前这里无条件 play，导致"谱面里设了不自动播放的粒子一开始就出现"。
-                    if (this._lastNow > 0 && !this._particlesStarted.has(d) && d.particles.autoPlay) {
-                        d.particles.play();
-                        this._particlesStarted.add(d);
-                    }
-                    // 粒子实例使用装饰局部坐标；container 已包含位置、旋转与锁定缩放。
-                    d.particles.setCamScaleMultiplier(1);
-                    d.particles.update(dt, { x: 0, y: 0 }, 0, 1);
-                } catch (err) {
-                    // 粒子异常不应中断整个装饰物渲染
-                    d.particles = null;
-                    console.error('[Decoration] particle update error', err);
-                }
-            }
-        }
         const camX = cameraPosition.x;
         const camY = cameraPosition.y;
         // 上一帧的相机位置（下面 camMoved 里会覆盖 _lastCamX/Y）——预筛要用"本帧相机位移"
@@ -3706,16 +4455,24 @@ export class DecorationManager {
         if (tilePositions) {
             this._tilePositions.clear();
             for (const floor of this._stickFloors) {
-                const pos = timelineManager!.samplePosition(`tile:${floor}`, now);
-                if (!pos) continue;
+                let pos = timelineManager!.samplePosition(`tile:${floor}`, now);
+                if (!pos) {
+                    if (this.tilePositions && floor >= 0 && floor < this.tilePositions.x.length) {
+                        pos = { x: this.tilePositions.getX(floor), y: this.tilePositions.getY(floor) };
+                    } else {
+                        continue;
+                    }
+                }
                 const sx = timelineManager!.sample(`tile:${floor}`, 'scaleX', now);
                 const sy = timelineManager!.sample(`tile:${floor}`, 'scaleY', now);
                 const scale = sx !== undefined ? ((sx + (sy ?? sx)) / 2) : 1;
                 const rot = needsStickRotation ? (timelineManager!.sample(`tile:${floor}`, 'rotation', now) ?? 0) : 0;
+                const opacity = timelineManager!.sample(`tile:${floor}`, 'opacity', now) ?? 1;
                 this._tilePositions.set(floor, {
                     x: pos.x, y: pos.y, z: scale, rotation: rot,
                     sx: sx !== undefined ? sx : 1,
                     sy: sy !== undefined ? sy : (sx !== undefined ? sx : 1),
+                    opacity,
                 });
             }
         }
@@ -3724,43 +4481,50 @@ export class DecorationManager {
             this.instancedRenderer.flush();
             return;
         }
-        // Compute camera visible area in world units
+        // Compute rotated camera visible AABB in world units
         const viewH = this.baseFrustumSize / camZ;
         const aspect = runtime && runtime.viewportHeight > 0
             ? runtime.viewportWidth / runtime.viewportHeight
             : 16 / 9;
         const halfW = viewH * aspect * 0.5;
         const halfH = viewH * 0.5;
-        const minX = camX - halfW, maxX = camX + halfW;
-        const minY = camY - halfH, maxY = camY + halfH;
-        // Spatial grid: query static decorations in cells overlapping the camera
-        // view, EXPANDED by the largest known decoration half-extent — grid cells
-        // index anchor points only, so a huge canvas anchored off-screen would
-        // otherwise be culled while still covering the viewport.
+        const cosCam = Math.abs(Math.cos(cameraRotation));
+        const sinCam = Math.abs(Math.sin(cameraRotation));
+        const cullHalfW = halfW * cosCam + halfH * sinCam;
+        const cullHalfH = halfW * sinCam + halfH * cosCam;
+        const minX = camX - cullHalfW, maxX = camX + cullHalfW;
+        const minY = camY - cullHalfH, maxY = camY + cullHalfH;
+        // Spatial grid: query static decorations in cells overlapping the rotated camera
+        // view, EXPANDED by the largest known decoration half-extent.
         const pad = this._staticQueryPad;
         const visibleStatic = this._staticGrid.query(minX - pad, minY - pad, maxX + pad, maxY + pad);
         this._visibleStaticSet.clear();
         for (let i = 0; i < visibleStatic.length; i++) this._visibleStaticSet.add(visibleStatic[i]);
         // Include animated statics even if outside original cell.
-        // 只遍历「有动画」的那一小撮，而不是全部静态装饰（否则每帧又是上万次查表）。
         const animatedList = this._animatedDecos;
         for (let i = 0; i < animatedList.length; i++) {
             const d = animatedList[i];
             if (d.isStaticWorld && !this._visibleStaticSet.has(d)) {
+                this._visibleStaticSet.add(d);
                 visibleStatic.push(d);
             }
         }
+        // 上一帧可见但本帧退出静态查询集的装饰必须显式隐藏
+        for (const prev of this._prevVisibleStatic) {
+            if (!this._visibleStaticSet.has(prev)) {
+                prev.setCulledVisible(false);
+            }
+        }
         const dLen = this._dynamicDecos.length;
-        // 预筛范围：视口再外扩半个视口（视差 ≤ 1 时，单帧相机位移不会超过这个量级）
-        const preMinX = minX - halfW, preMaxX = maxX + halfW;
-        const preMinY = minY - halfH, preMaxY = maxY + halfH;
+        // 预筛范围：旋转后视口再外扩半个视口
+        const preMinX = minX - cullHalfW, preMaxX = maxX + cullHalfW;
+        const preMinY = minY - cullHalfH, preMaxY = maxY + cullHalfH;
+        const preScaleFactor = (adoZoom && adoZoom > 0)
+            ? (adoZoom / ((this.levelData?.settings?.zoom || 100) * ((runtime?.editorWheelZoom && runtime.editorWheelZoom > 0) ? runtime.editorWheelZoom : 1)))
+            : 1;
         for (let i = 0; i < dLen; i++) {
             const d = this._dynamicDecos[i];
             if (d.config.visible !== false) {
-                // 便宜预筛：非动画、非贴砖、非相机/行星锚定的装饰，位置只随相机视差线性
-                // 变化 —— 先用同一公式算个大概位置，远离视口的直接跳过。
-                // 大关卡里绝大多数装饰都远离视口，而 updatePosition（含实例矩阵写入）很贵，
-                // 这一条就是几毫秒的差别。
                 const rt = d.config.relativeTo;
                 if (USE_DYNAMIC_PRECULL
                     && !d.hasTimeline && !d.config.stickToFloor
@@ -3768,18 +4532,19 @@ export class DecorationManager {
                     && rt !== DecPlacementType.Player
                     && rt !== DecPlacementType.RedPlanet && rt !== DecPlacementType.BluePlanet
                     && rt !== DecPlacementType.GreenPlanet) {
-                    // 精确预测（非动画装饰的位置 = 基准 + 视差 × 相机位移），
-                    // 再和"上一帧的实际位置"做一致性校验：**对得上**才允许跳过。
-                    // 这样任何状态变更（SetPlacementType / 基点重算等）都会因 drift
-                    // 变大而自动放弃剔除，不会出现"被剔掉的装饰再也回不来"。
                     const bx = d.currentPosition.x, by = d.currentPosition.y;
                     const px = d.currentParallax.x, py = d.currentParallax.y;
-                    const predX = bx + (camX - bx) * px;
-                    const predY = by + (camY - by) * py;
+                    const sf = (d.config.lockScale ? preScaleFactor : 1) * d.config.scaleMultiplier;
+                    const predX = bx + (camX - bx) * px + d.currentParallaxOffset.x * sf;
+                    const predY = by + (camY - by) * py + d.currentParallaxOffset.y * sf;
                     const camShift = Math.max(Math.abs(camX - prevCamX), Math.abs(camY - prevCamY));
-                    const padP = (d.baseSizeX * Math.abs(d.config.scale[0]) + d.baseSizeY * Math.abs(d.config.scale[1])) / 100
-                        + Math.abs(d.config.pivotOffset[0]) * Math.abs(d.currentScale.x)
-                        + Math.abs(d.config.pivotOffset[1]) * Math.abs(d.currentScale.y) + 8;
+                    const [effPx, effPy] = d.getEffectivePivotOffset();
+                    const scMax = Math.max(
+                        Math.abs(d.currentScale.x) * sf,
+                        Math.abs(d.currentScale.y) * sf,
+                    );
+                    const padP = Math.hypot(d.baseSizeX * 0.5, d.baseSizeY * 0.5) * scMax
+                        + Math.hypot(effPx, effPy) * scMax + 8;
                     const slack = padP + camShift * 2;
                     const p = d.container.position;
                     const drift = Math.max(Math.abs(p.x - predX), Math.abs(p.y - predY));
@@ -3794,29 +4559,29 @@ export class DecorationManager {
                 const p = d.container.position;
                 const csx = Math.abs(d.container.scale.x);
                 const csy = Math.abs(d.container.scale.y);
-                let hw: number, hh: number;
+                let hw0: number, hh0: number;
                 if (d.isInstanced) {
-                    hw = d.baseSizeX * csx * 0.5;
-                    hh = d.baseSizeY * csy * 0.5;
+                    hw0 = d.baseSizeX * csx * 0.5;
+                    hh0 = d.baseSizeY * csy * 0.5;
                 } else if (d.sprite) {
-                    hw = Math.abs(d.sprite.scale.x) * csx * 0.5;
-                    hh = Math.abs(d.sprite.scale.y) * csy * 0.5;
+                    hw0 = Math.abs(d.sprite.scale.x) * csx * 0.5;
+                    hh0 = Math.abs(d.sprite.scale.y) * csy * 0.5;
                 } else if (d.mesh) {
-                    // 图片/文字装饰现在是 1x1 平面 × mesh.scale（= 原始像素尺寸）
-                    hw = Math.abs(d.mesh.scale.x) * csx * 0.5;
-                    hh = Math.abs(d.mesh.scale.y) * csy * 0.5;
+                    hw0 = Math.abs(d.mesh.scale.x) * csx * 0.5;
+                    hh0 = Math.abs(d.mesh.scale.y) * csy * 0.5;
                 } else {
-                    hw = csx * 0.5; hh = csy * 0.5;
+                    hw0 = csx * 0.5; hh0 = csy * 0.5;
                 }
-                // pivotOffset 把可视内容整体推离 container 锚点；剔除的包围盒
-                // 必须同时包含“内容尺寸 + 支点偏移”，否则贴边的大图会偶发消失。
-                hw += Math.abs(d.config.pivotOffset[0]) * csx;
-                hh += Math.abs(d.config.pivotOffset[1]) * csy;
+                const [effPx, effPy] = d.getEffectivePivotOffset();
+                const rot = d.container.rotation.z;
+                const cosR = Math.cos(rot), sinR = Math.sin(rot);
+                const absCos = Math.abs(cosR), absSin = Math.abs(sinR);
+                const pivX = effPx * csx, pivY = effPy * csy;
+                const hw = hw0 * absCos + hh0 * absSin + Math.abs(pivX * cosR - pivY * sinR);
+                const hh = hw0 * absSin + hh0 * absCos + Math.abs(pivX * sinR + pivY * cosR);
                 if (hw > this._staticQueryPad || hh > this._staticQueryPad) this.noteDecoExtent(hw, hh);
                 const vis = p.x + hw >= minX && p.x - hw <= maxX && p.y + hh >= minY && p.y - hh <= maxY;
                 d.setCulledVisible(vis);
-                // Object(Floor) 的 Glow/Blink/Switch/Rainbow/Volume/Pulse 颜色要按
-                // 当前时间重算；只对最终可见的少数实例做，避免上万个地板每帧全算。
                 if (d.container.visible && d.objColorAnimated) this.applyObjectFloorColors(d);
                 this.collectObjectFloor(d, vis);
             } else {
@@ -3830,42 +4595,111 @@ export class DecorationManager {
                 const p = d.container.position;
                 const csx = Math.abs(d.container.scale.x);
                 const csy = Math.abs(d.container.scale.y);
-                let hw: number, hh: number;
+                let hw0: number, hh0: number;
                 if (d.isInstanced) {
-                    hw = d.baseSizeX * csx * 0.5;
-                    hh = d.baseSizeY * csy * 0.5;
+                    hw0 = d.baseSizeX * csx * 0.5;
+                    hh0 = d.baseSizeY * csy * 0.5;
                 } else if (d.sprite) {
-                    hw = Math.abs(d.sprite.scale.x) * csx * 0.5;
-                    hh = Math.abs(d.sprite.scale.y) * csy * 0.5;
+                    hw0 = Math.abs(d.sprite.scale.x) * csx * 0.5;
+                    hh0 = Math.abs(d.sprite.scale.y) * csy * 0.5;
                 } else if (d.mesh) {
-                    // 图片/文字装饰现在是 1x1 平面 × mesh.scale（= 原始像素尺寸）
-                    hw = Math.abs(d.mesh.scale.x) * csx * 0.5;
-                    hh = Math.abs(d.mesh.scale.y) * csy * 0.5;
+                    hw0 = Math.abs(d.mesh.scale.x) * csx * 0.5;
+                    hh0 = Math.abs(d.mesh.scale.y) * csy * 0.5;
                 } else {
-                    hw = csx * 0.5; hh = csy * 0.5;
+                    hw0 = csx * 0.5; hh0 = csy * 0.5;
                 }
-                // pivotOffset 把可视内容整体推离 container 锚点；剔除的包围盒
-                // 必须同时包含“内容尺寸 + 支点偏移”，否则贴边的大图会偶发消失。
-                hw += Math.abs(d.config.pivotOffset[0]) * csx;
-                hh += Math.abs(d.config.pivotOffset[1]) * csy;
+                const [effPx, effPy] = d.getEffectivePivotOffset();
+                const rot = d.container.rotation.z;
+                const cosR = Math.cos(rot), sinR = Math.sin(rot);
+                const absCos = Math.abs(cosR), absSin = Math.abs(sinR);
+                const pivX = effPx * csx, pivY = effPy * csy;
+                const hw = hw0 * absCos + hh0 * absSin + Math.abs(pivX * cosR - pivY * sinR);
+                const hh = hw0 * absSin + hh0 * absCos + Math.abs(pivX * sinR + pivY * cosR);
                 if (hw > this._staticQueryPad || hh > this._staticQueryPad) this.noteDecoExtent(hw, hh);
                 const vis = p.x + hw >= minX && p.x - hw <= maxX && p.y + hh >= minY && p.y - hh <= maxY;
                 d.setCulledVisible(vis);
-                // Object(Floor) 的 Glow/Blink/Switch/Rainbow/Volume/Pulse 颜色要按
-                // 当前时间重算；只对最终可见的少数实例做，避免上万个地板每帧全算。
                 if (d.container.visible && d.objColorAnimated) this.applyObjectFloorColors(d);
                 this.collectObjectFloor(d, vis);
             } else {
                 d.setCulledVisible(false);
             }
         }
+        // Swap visibleStatic sets for next frame exit tracking
+        const tmpSet = this._prevVisibleStatic;
+        this._prevVisibleStatic = this._visibleStaticSet;
+        this._visibleStaticSet = tmpSet;
+        this._visibleStaticSet.clear();
+        // 粒子系统驱动：放在动态/静态位置同步之后，确保 World 模拟空间读取到当前帧的 container 位姿
+        const pdt = runtime?.paused ? 0 : dt * this.songPitch;
+        for (let i = 0; i < len; i++) {
+            const d = list[i];
+            if (!PARTICLES_ENABLED || !d.particles) continue;
+            const vis = d.config.visible !== false;
+            d.particles.setVisible(vis);
+            if (vis) {
+                try {
+                    if (!runtime?.paused && !this._particlesStarted.has(d) && d.particles.autoPlay) {
+                        d.particles.play();
+                        this._particlesStarted.add(d);
+                    }
+                    d.particles.setCamScaleMultiplier(1);
+                    d.particles.update(
+                        pdt,
+                        { x: d.container.position.x, y: d.container.position.y },
+                        d.container.rotation.z,
+                        Math.abs(d.container.scale.x) || 1,
+                    );
+                } catch (err) {
+                    // 粒子异常不应中断整个装饰物渲染
+                    d.particles = null;
+                    console.error('[Decoration] particle update error', err);
+                }
+            }
+        }
         // Object(Floor) 实例化批次：本帧可见的块写进实例缓冲
         if (this.objectFloorBatch) {
             this.objectFloorBatch.flush();
+        }
+        if (this.bgObjectFloorBatch) {
+            this.bgObjectFloorBatch.flush();
+        }
+        if (this.objectFloorBatch || this.bgObjectFloorBatch) {
             this._objFloorDirty = false;
         }
         this.instancedRenderer.flush();
+        for (let i = 0; i < this._crossLayerMaskProxies.length; i++) {
+            const m = this._crossLayerMaskProxies[i];
+            if (!m._crossLayerProxy || !m.mesh) continue;
+            m.mesh.updateWorldMatrix(true, false);
+            m._crossLayerProxy.matrix.copy(m.mesh.matrixWorld);
+            m._crossLayerProxy.visible = m.container.visible;
+        }
         this._editorDirty = false;
+    }
+
+    /** 震屏期间只重算依赖相机位置的动态装饰（Camera/CameraAspect/视差），不推进粒子时间。 */
+    public syncCameraShake(
+        cameraPosition: Vector3,
+        cameraRotation: number,
+        cameraZoom: number,
+        adoZoom?: number,
+        runtime?: DecorationRuntimeContext,
+    ): void {
+        const camZ = cameraZoom || 1.0;
+        const tilePositions = this._tilePositions.size > 0 ? this._tilePositions : undefined;
+        for (let i = 0; i < this._dynamicDecos.length; i++) {
+            const d = this._dynamicDecos[i];
+            if (!d.container.visible) continue;
+            d.updatePosition(cameraPosition, cameraRotation, camZ, tilePositions, adoZoom, runtime);
+        }
+        this.instancedRenderer.flush();
+        for (let i = 0; i < this._crossLayerMaskProxies.length; i++) {
+            const m = this._crossLayerMaskProxies[i];
+            if (!m._crossLayerProxy || !m.mesh) continue;
+            m.mesh.updateWorldMatrix(true, false);
+            m._crossLayerProxy.matrix.copy(m.mesh.matrixWorld);
+            m._crossLayerProxy.visible = m.container.visible;
+        }
     }
 
     /**
@@ -3874,7 +4708,8 @@ export class DecorationManager {
      * 也必须挡住（container.visible 是 setCulledVisible 算出来的合成可见性）。
      */
     private collectObjectFloor(deco: DecorationInstance, _inView: boolean): void {
-        const batch = this.objectFloorBatch;
+        const isBg = this._backgroundPassEnabled && this.isBackgroundDeco(deco);
+        const batch = isBg ? this.bgObjectFloorBatch : this.objectFloorBatch;
         if (!batch) return;
         if (!deco.container.visible) return;
         const tpl = deco.objTpl;
@@ -3901,7 +4736,25 @@ export class DecorationManager {
     public applyImageTo(deco: DecorationInstance, filename: string): void {
         deco.config.decorationImage = filename;
         if (deco.config.decorationType === DecorationType.Particle) {
-            if (!filename) return;
+            if (!filename) {
+                if (deco.particles) {
+                    ++deco.textureRequestId;
+                    deco.particles.setTexture(this.textures.placeholder);
+                }
+                return;
+            }
+            if (deco.particles) {
+                const url = this.findImageUrl(filename);
+                if (!url) return;
+                const reqId = ++deco.textureRequestId;
+                const smooth = deco.config.imageSmoothing !== false;
+                this.textures.request(filename, url, tex => {
+                    if (deco.textureRequestId !== reqId) return;
+                    this.applyTextureOptions(tex, smooth);
+                    deco.particles?.setTexture(tex);
+                }, this.findImageBlob(filename));
+                return;
+            }
             this.setupParticle(deco, deco.originEvent || deco.sourceEvent || {});
             return;
         }
@@ -3937,8 +4790,22 @@ export class DecorationManager {
         }
     }
 
-    /** MoveDecorations 可在播放中切换 stencil 角色，需从实例批次迁移到独立 sprite。 */
+    /** MoveDecorations 可在播放中切换 stencil 角色，需从实例批次迁移到独立 sprite / mesh。 */
     public applyMaskTo(deco: DecorationInstance): void {
+        if (deco.config.decorationType === DecorationType.Object) {
+            if (deco.objTpl && deco.config.maskingType !== MaskingType.None) {
+                this.applyObjectPropsTo(deco, {});
+                return;
+            }
+            if (deco.objectGroup) {
+                deco.objectGroup.traverse((child) => {
+                    const mat = (child as any).material as Material | Material[] | undefined;
+                    if (Array.isArray(mat)) mat.forEach(m => deco.applyStencilMaskTest(m));
+                    else if (mat) deco.applyStencilMaskTest(mat);
+                });
+            }
+            return;
+        }
         const isMask = deco.config.maskingType === MaskingType.Mask;
         if (!isMask && deco.config.decorationType !== DecorationType.Image
             && deco.config.decorationType !== DecorationType.Text) return;
@@ -3958,13 +4825,15 @@ export class DecorationManager {
      * EmitParticle → 立刻补发 count 个；SetParticle → 覆盖粒子参数。
      */
     public applyParticleEvent(ev: any): void {
-        const tags = String(ev?.tag ?? '').split(/\s+/).filter(Boolean);
+        const tags = parseDecoTags(ev?.tag);
         if (tags.length === 0) return;
+        const seen = new Set<DecorationInstance>();
         for (const tg of tags) {
             const list = this.taggedDecorations.get(tg);
             if (!list) continue;
             for (const d of list) {
-                if (!d.particles) continue;
+                if (seen.has(d) || !d.particles) continue;
+                seen.add(d);
                 if (ev.eventType === 'EmitParticle') {
                     d.particles.burst(ev.count ?? 1);
                     continue;
@@ -4018,21 +4887,22 @@ export class DecorationManager {
         let stroke = deco.objColor2;
         const tcm = this.tileColorManager;
         if (tcm) {
-            const floor = deco.config.floor ?? 0;
+            // ObjectFloors.cs:17, 405: 周期按秒、序号 0（无脉冲偏移），无 Stripes。
+            const colorType = deco.objColorType === 'Stripes' ? 'Single' : deco.objColorType;
             const cfg: TileColorConfig = {
                 trackStyle: deco.objTrackStyle,
-                trackColorType: deco.objColorType,
+                trackColorType: colorType,
                 trackColor: '#' + deco.objColor1.getHexString(),
                 secondaryTrackColor: '#' + deco.objColor2.getHexString(),
-                trackColorPulse: deco.objColorPulse,
+                trackColorPulse: 'None',
                 trackColorAnimDuration: deco.objColorAnimDuration,
                 trackPulseLength: deco.objColorPulseLength,
                 trackOpacity: 1,
-                startFloor: floor,
+                startFloor: 0,
                 recolorTriggerTime: 0,
             };
-            const rendered = tcm.getTileRenderer(floor, this.currentTime || 0, cfg);
-            fill = new Color(parseDecoColor(rendered.color, 'ffffff')[0]);
+            const rendered = tcm.getTileRenderer(0, this.currentTime || 0, cfg);
+            fill = new Color(parseDecoColor(rendered.color, 'debb7b')[0]);
             stroke = new Color(parseDecoColor(rendered.bgcolor, 'ffffff')[0]);
             // trackColor 的 alpha（RGBcolor.convert 取的后两位）→ 物体轨道的整体透明度。
             // 之前这一路被丢掉（固定 trackOpacity: 1），半透明轨道色不生效。
@@ -4060,34 +4930,29 @@ export class DecorationManager {
     /** 时间轴采样驱动：SetObject（Planet / Floor 属性）。 */
     public applyObjectPropsTo(deco: DecorationInstance, props: Partial<DecorationConfig>): void {
         if (deco.config.decorationType !== DecorationType.Object) return;
+        for (const [k, v] of Object.entries(props)) {
+            if (v !== undefined) (deco.config as any)[k] = v;
+        }
         // SetPlanetColor/SetPlanetTailColor：
         // 只有 planetColorType == Custom 时 planetColor/planetTailColor 才生效，
         // 预设类型（DefaultRed/DefaultBlue/Gold/Overseer）用预设颜色。
-        const presetType = deco.config.planetColorType;
+        const presetType = props.planetColorType ?? deco.config.planetColorType;
         const planetCustom = presetType == null || presetType === 'Custom';
-        if (props.planetColor !== undefined) {
-            deco.config.planetColor = props.planetColor;
-            if (planetCustom) {
-                const [hex, alpha] = parseDecoColor(props.planetColor, 'ffffff');
-                deco.currentColor.set(hex);
-                deco.currentOpacity = (deco.config.opacity / 100) * alpha;
-            }
+        if (props.planetColor !== undefined && planetCustom) {
+            const [hex, alpha] = parseDecoColor(props.planetColor, 'ffffff');
+            deco.currentColor.set(hex);
+            deco.objPlanetAlpha = alpha;
         }
-        if (props.planetTailColor !== undefined) {
-            deco.config.planetTailColor = props.planetTailColor;
-            if (planetCustom) {
-                const [tailC] = parseDecoColor(props.planetTailColor, 'ffffff');
-                deco.setPlanetTrailColor(new Color(tailC));
-            }
-        }
-        if (props.trackColor !== undefined) {
-            deco.config.trackColor = props.trackColor;
+        if (props.planetTailColor !== undefined && planetCustom) {
+            const [tailC] = parseDecoColor(props.planetTailColor, 'ffffff');
+            deco.setPlanetTrailColor(new Color(tailC));
         }
         if (props.trackOpacity !== undefined) {
-            deco.config.trackOpacity = props.trackOpacity;
-            deco.currentOpacity = ((deco.config.opacity ?? 100) / 100) * (Number(props.trackOpacity) / 100);
+            const to = Number(props.trackOpacity);
+            deco.config.trackOpacity = to;
+            deco.config.opacity = to;
+            deco.currentOpacity = to / 100;
         }
-        if (props.trackIcon !== undefined) deco.config.trackIcon = props.trackIcon;
 
         // ResetDecoration 会用更新后的 sourceLevelEvent 重新构建 Object renderer。
         // 同样重建可确保 Planet body/tail 与 Floor 的顶点色、透明度、图标一起更新。
@@ -4103,7 +4968,11 @@ export class DecorationManager {
             deco.objectGroup = null;
             deco.iconSprite = null;
         }
-        deco.sourceEvent = { ...(deco.sourceEvent || {}), ...deco.config, ...props };
+        const mergedSource: any = { ...(deco.sourceEvent || {}), ...deco.config, ...props };
+        if (props.trackColor2 !== undefined) {
+            mergedSource.secondaryTrackColor = props.trackColor2;
+        }
+        deco.sourceEvent = mergedSource;
         this.setupObjectVisual(deco, deco.sourceEvent);
         deco.updateTransform();
     }
@@ -4111,29 +4980,50 @@ export class DecorationManager {
     private rebuildFloorIcon(deco: DecorationInstance): void {
         if (deco.iconSprite && deco.objectGroup) {
             deco.objectGroup.remove(deco.iconSprite);
+            if ((deco.iconSprite as any).geometry) (deco.iconSprite as any).geometry.dispose();
             (deco.iconSprite.material as Material).dispose();
             deco.iconSprite = null;
         }
         const trackIcon = deco.config.trackIcon;
         if (!trackIcon || trackIcon === 'None' || !deco.objectGroup) return;
-        const texType = getIconTextureForCustomFloor(trackIcon);
+        const texType = getIconTextureForCustomFloor(trackIcon, !!deco.config.trackRedSwirl);
         if (texType) {
             const tex = getIconTexture(texType);
-            const sprite = createIconSprite(tex, deco.currentOpacity, 0.44);
-            sprite.position.set(0, 0, 0.005);
-            if (texType === 'TwirlB1') {
-                const floorIdx = deco.config.floor;
-                if (floorIdx !== undefined && this.tilePositions && floorIdx < this.tilePositions.x.length - 1) {
-                    const exitAngle = Math.atan2(
-                        this.tilePositions.getY(floorIdx + 1) - this.tilePositions.getY(floorIdx),
-                        this.tilePositions.getX(floorIdx + 1) - this.tilePositions.getX(floorIdx)
-                    );
-                    (sprite.material as SpriteMaterial).rotation = exitAngle - Math.PI / 3;
-                }
+            const iconMat = new MeshBasicMaterial({
+                map: tex,
+                transparent: true,
+                opacity: deco.currentOpacity * deco.objColorOpacity,
+                side: DoubleSide,
+                depthWrite: false,
+            });
+            deco.applyStencilMaskTest(iconMat);
+            const iconMesh = new Mesh(new PlaneGeometry(0.44, 0.44), iconMat);
+            iconMesh.position.set(0, 0, 0.005);
+            let iconAngle = 0;
+            if (deco.config.trackIconAngle !== undefined && deco.config.trackIconAngle !== null) {
+                iconAngle = Number(deco.config.trackIconAngle) * Math.PI / 180;
             }
-            deco.objectGroup.add(sprite);
-            deco.iconSprite = sprite;
+            iconMesh.rotation.z = -iconAngle;
+            if (deco.config.trackIconFlipped) {
+                iconMesh.scale.x = -Math.abs(iconMesh.scale.x);
+            }
+            if ((trackIcon === 'Rabbit' || trackIcon === 'DoubleRabbit' || trackIcon === 'Snail' || trackIcon === 'DoubleSnail')
+                && deco.config.trackGraySetSpeedIcon) {
+                iconMat.color.setHex(0x9a9a9a);
+            }
+            deco.objectGroup.add(iconMesh);
+            deco.iconSprite = iconMesh;
         }
+    }
+
+    /** 时间倒流时恢复粒子初始参数并清空活跃粒子，让后续 SetParticle/autoPlay 按时间轴重放。 */
+    public resetParticlesOnRewind(): void {
+        for (const d of this.decoList) {
+            if (!d.particles) continue;
+            d.particles.resetConfig();
+            d.particles.stop(true);
+        }
+        this._particlesStarted.clear();
     }
 
     public reset(): void {
@@ -4144,6 +5034,7 @@ export class DecorationManager {
             if (p) p.stop();
         }
         this._particlesStarted.clear();
+        this._prevVisibleStatic.clear();
     }
 
     public clear(): void {
@@ -4158,12 +5049,19 @@ export class DecorationManager {
         this.maskStencilRefs.clear();
         this._maskTargetsDirty = false;
         this._maskRegistryDirty = true;
+        this._crossLayerMaskProxies.length = 0;
+        this._prevVisibleStatic.clear();
+        this._visibleStaticSet.clear();
         this._objFloorDirty = true;
         // clear() 用于 init/重新载入；批次必须重建，否则第一次 init 后
         // objectFloorBatch 指向已 dispose 的旧管理器，Object(Floor) 全部不渲染。
         this.objectFloorBatch?.dispose();
         this.objectFloorBatch = USE_OBJECT_FLOOR_BATCH
             ? new ObjectFloorBatchManager(this.container)
+            : null;
+        this.bgObjectFloorBatch?.dispose();
+        this.bgObjectFloorBatch = USE_OBJECT_FLOOR_BATCH
+            ? new ObjectFloorBatchManager(this.backgroundGroup)
             : null;
         this.decorations.clear();
         this.decoList.length = 0;
@@ -4190,7 +5088,11 @@ export class DecorationManager {
         // clear() 会为下一次 init 重建批次；最终销毁时再释放它。
         this.objectFloorBatch?.dispose();
         this.objectFloorBatch = null;
+        this.bgObjectFloorBatch?.dispose();
+        this.bgObjectFloorBatch = null;
         this.instancedRenderer.dispose();
+        this.customImages.clear();
+        this.customImageBlobs.clear();
         this.textures.dispose();
         this.scene.remove(this.container);
     }
@@ -4236,8 +5138,8 @@ export class DecorationManager {
             case 'GreenPlanet':
             case DecPlacementType.GreenPlanet:
                 return DecPlacementType.GreenPlanet;
-            // 原版对无法识别的值一律归到 Player（Jf），不是 Tile
-            default: return DecPlacementType.Player;
+            // 未识别的值回退到 Tile（显式 'Player' 已在上方处理）
+            default: return DecPlacementType.Tile;
         }
     }
 

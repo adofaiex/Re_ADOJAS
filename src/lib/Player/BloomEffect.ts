@@ -72,6 +72,7 @@ export class BloomEffect {
     private fsQuad: Mesh;
     private scene: Scene;
     private camera: OrthographicCamera;
+    private _drawBufSize: Vector2 = new Vector2();
 
     /** 当前 medium bloom 纹理（合成用）。 */
     private bloomTexture: Texture | null = null;
@@ -81,6 +82,7 @@ export class BloomEffect {
             uniforms: {
                 tDiffuse: { value: null },
                 threshold: { value: 0.75 },
+                uSourceIsLinear: { value: 1 },
             },
             vertexShader: passVert,
             fragmentShader: thresholdFrag,
@@ -107,6 +109,7 @@ export class BloomEffect {
                 tBloom: { value: null },
                 bloomAmount: { value: 1 },
                 tint: { value: new Color(1, 1, 1) },
+                uSourceIsLinear: { value: 1 },
             },
             vertexShader: passVert,
             fragmentShader: compositeFrag,
@@ -218,9 +221,23 @@ export class BloomEffect {
         (this.blurMaterial.uniforms.uOffsetB.value as Vector2).set(sx * (m / 3), sy * (-m * 4 / 3));
     }
 
-    render(renderer: WebGLRenderer, sourceTexture: Texture, targetRenderTarget: WebGLRenderTarget | null = null): void {
+    render(
+        renderer: WebGLRenderer,
+        sourceTexture: Texture,
+        targetRenderTarget: WebGLRenderTarget | null = null,
+        sourceIsLinear: boolean = true,
+    ): void {
         if (!this.enabled) return;
+        if (this.width <= 1 || this.height <= 1) {
+            renderer.getDrawingBufferSize(this._drawBufSize);
+            if (this._drawBufSize.x > 1 && this._drawBufSize.y > 1) {
+                this.width = this._drawBufSize.x;
+                this.height = this._drawBufSize.y;
+            }
+        }
         this.resizeTargets();
+        this.thresholdMaterial.uniforms.uSourceIsLinear.value = sourceIsLinear ? 1 : 0;
+        this.compositeMaterial.uniforms.uSourceIsLinear.value = sourceIsLinear ? 1 : 0;
         const rtA = this.rtWorkA!;
         const rtB = this.rtWorkB!;
         const num = BLOOM_HEIGHT / this.height;

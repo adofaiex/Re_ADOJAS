@@ -187,8 +187,9 @@ export function getLevelBaseDir(): string | null {
 export interface LevelAssetLoaders {
   loadMusic: (url: string) => void
   loadVideo: (url: string) => void
-  registerDecorationImage: (name: string, url: string) => void
+  registerDecorationImage: (name: string, url: string, blob?: Blob, deferLoad?: boolean) => void
   registerCustomBGImage: (name: string, url: string) => void
+  preloadDecorationTextures?: () => Promise<number>
 }
 
 /**
@@ -240,11 +241,19 @@ export async function autoLoadAssets(
 
   // 3. 装饰图片
   const decImages = collectDecImages(levelData)
+  let registeredDecor = 0
   for (const name of decImages) {
     try {
       const p = join(levelDir, name)
-      if (existsSync(p)) loaders.registerDecorationImage(name, URL.createObjectURL(readFileBlob(p)))
+      if (existsSync(p)) {
+        const blob = readFileBlob(p)
+        loaders.registerDecorationImage(name, URL.createObjectURL(blob), blob, true)
+        registeredDecor++
+      }
     } catch { /* ignore */ }
+  }
+  if (registeredDecor > 0 && loaders.preloadDecorationTextures) {
+    await loaders.preloadDecorationTextures()
   }
 
   // 4. 背景图片：settings.bgImage + 所有 CustomBackground（/旧 SetCustomBG）事件引用的 bgImage

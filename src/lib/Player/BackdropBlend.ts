@@ -63,11 +63,27 @@ const FRAG = `
 uniform sampler2D uMap;
 uniform sampler2D uBackdrop;
 uniform vec2  uResolution;
+uniform vec2  uUvOffset;
+uniform vec2  uUvRepeat;
 uniform vec4  uColor;
 uniform float uOpacity;
 uniform int   uMode;
 uniform float uUseMap;
 varying vec2 vUv;
+
+vec3 linearToSRGB3( vec3 c ) {
+    vec3 cl = max( c, vec3( 0.0 ) );
+    vec3 lo = cl * 12.92;
+    vec3 hi = 1.055 * pow( cl, vec3( 1.0 / 2.4 ) ) - 0.055;
+    return mix( lo, hi, step( vec3( 0.0031308 ), cl ) );
+}
+
+vec3 srgbToLinear3( vec3 c ) {
+    vec3 cl = max( c, vec3( 0.0 ) );
+    vec3 lo = cl / 12.92;
+    vec3 hi = pow( ( cl + 0.055 ) / 1.055, vec3( 2.4 ) );
+    return mix( lo, hi, step( vec3( 0.04045 ), cl ) );
+}
 
 vec3 blendOverlay( vec3 b, vec3 s ) {
     return mix( 2.0 * b * s, 1.0 - 2.0 * ( 1.0 - b ) * ( 1.0 - s ), step( 0.5, b ) );
@@ -89,26 +105,39 @@ vec3 blendForMode( int mode, vec3 b, vec3 s ) {
 
 void main() {
     // 无贴图时 source 就是纯色（原版 uUseMap==0 分支）
-    vec4 tex = uUseMap > 0.5 ? texture2D( uMap, vUv ) : vec4( 1.0 );
-    vec3 src = tex.rgb * uColor.rgb;
+    vec4 tex = uUseMap > 0.5 ? texture2D( uMap, vUv * uUvRepeat + uUvOffset ) : vec4( 1.0 );
     float alpha = tex.a * uColor.a * uOpacity;
+    if ( alpha < 0.004 ) discard;
 
+    // 官方 Unity 运行在 Gamma (sRGB) 空间：先把线性 backdrop/source 转到 sRGB 做混合，再转回线性输出
+    vec3 srcSrgb = linearToSRGB3( clamp( tex.rgb * uColor.rgb, vec3( 0.0 ), vec3( 1.0 ) ) );
     vec4 bd = texture2D( uBackdrop, gl_FragCoord.xy / uResolution );
-    vec3 blended = blendForMode( uMode, bd.rgb, src );
+    vec3 bdSrgb = linearToSRGB3( clamp( bd.rgb, vec3( 0.0 ), vec3( 1.0 ) ) );
+    vec3 blendedSrgb = blendForMode( uMode, bdSrgb, srcSrgb );
+    vec3 outLinear = srgbToLinear3( mix( bdSrgb, blendedSrgb, alpha ) );
 
-    gl_FragColor = vec4( mix( bd.rgb, blended, alpha ), bd.a );
+    gl_FragColor = vec4( outLinear, bd.a );
     #include <colorspace_fragment>
 }
 `;
 
 /** 背景混合材质：一个带贴图的普通 Mesh 用它渲染即可（world 变换走 three 常规管线）。 */
-export function createBackdropBlendMaterial(map: Texture | null, mode: BackdropBlendMode): ShaderMaterial {
+export function createBackdropBlendMaterial(
+    map: Texture | null,
+    mode: BackdropBlendMode,
+    repeatX: number = 1,
+    repeatY: number = 1,
+    offsetX: number = 0,
+    offsetY: number = 0,
+): ShaderMaterial {
     return new ShaderMaterial({
         uniforms: {
             uMap: { value: map },
             uUseMap: { value: map ? 1 : 0 },
             uBackdrop: { value: null },
             uResolution: { value: new Vector2(1, 1) },
+            uUvOffset: { value: new Vector2(offsetX, offsetY) },
+            uUvRepeat: { value: new Vector2(repeatX, repeatY) },
             uColor: { value: new Vector4(1, 1, 1, 1) },
             uOpacity: { value: 1 },
             uMode: { value: mode },

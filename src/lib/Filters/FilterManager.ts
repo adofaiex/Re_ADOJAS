@@ -2,14 +2,16 @@ import {
     ClampToEdgeWrapping,
     LinearFilter,
     Mesh,
+    NearestFilter,
     NoBlending,
+    NoColorSpace,
     OrthographicCamera,
     PlaneGeometry,
     RGBAFormat,
     RawShaderMaterial,
+    RepeatWrapping,
     Scene,
     ShaderMaterial,
-    SRGBColorSpace,
     Texture,
     TextureLoader,
     Vector2,
@@ -74,12 +76,23 @@ export interface FilterBloomChain {
     render: (renderer: WebGLRenderer, source: Texture, target: WebGLRenderTarget | null) => Texture | null
 }
 
+interface FilterFieldTween {
+    start: [number, number, number, number]
+    target: [number, number, number, number]
+    startTime: number
+    duration: number
+    easing: string
+    isInt: boolean
+}
+
 interface FilterState {
     /** Official CameraFilterPack component name when resolved, otherwise kind. */
     key: string
     officialName: string | null
     definition: GeneratedFilterDefinition | null
     fields: FilterFieldValue[]
+    initialized: boolean
+    fieldTweens: Array<FilterFieldTween | null>
     order: number
     kind: FilterKind
     enabled: boolean
@@ -130,6 +143,9 @@ const LEGACY_FILTER_TEXTURES: Record<string, Record<string, string>> = {
     CameraFilterPackLegacy_Real_VHS: {
         VHS: 'CameraFilterPack_VHS1',
         VHS2: 'CameraFilterPack_VHS2',
+    },
+    CameraFilterPackLegacy_Noise_TV: {
+        Texture2: 'CameraFilterPack_TV_Noise',
     },
     CameraFilterPack_Real_VHS: {
         VHS: 'CameraFilterPack_VHS1',
@@ -201,6 +217,11 @@ export class FilterManager {
     private resultTarget: WebGLRenderTarget | null = null
     /** Bloom inside the ordered filter chain (ADOUAC VideoBloom slot). */
     private bloomChainTarget: WebGLRenderTarget | null = null
+    /** Reusable intermediate RT for multi-pass manual filters (e.g. GaussianBlur). */
+    private manualTarget: WebGLRenderTarget | null = null
+    /** Reusable downsampled RT for downscale+upscale manual filters (e.g. Real_VHS / Blurry / 8bits). */
+    private smallTarget: WebGLRenderTarget | null = null
+    private smallTargetNearest = false
 
     private readonly scene = new Scene()
     private readonly camera = new OrthographicCamera(-1, 1, 1, -1, 0, 1)
@@ -218,9 +239,8 @@ export class FilterManager {
 
     /**
      * 全局 wet/dry 强度。1 = 原版滤镜全强度；0 = 完全原图。
-     * 先临时降到 0.3 做视觉校准；之后可恢复 1。
      */
-    public effectScale = 0.6
+    public effectScale = 1
 
     /** SetFilter 里出现 Bloom 时交给 Player 的现有 BloomEffect，避免两套 bloom。 */
     public onBloom: ((enabled: boolean, intensity: number) => void) | null = null
@@ -276,6 +296,7 @@ export class FilterManager {
         this.originalTarget = this.createTarget(w, h, false)
         this.resultTarget = this.createTarget(w, h, false)
         this.bloomChainTarget = this.createTarget(w, h, false)
+        this.manualTarget = this.createTarget(w, h, false)
         for (const material of this.materials.values()) this.setMaterialSize(material)
         this.setMaterialSize(this.copyMaterial)
         this.setMaterialSize(this.linearToSRGBMaterial)
@@ -317,7 +338,7 @@ export class FilterManager {
     }
 
     public setEffectScale(scale: number): number {
-        this.effectScale = Math.max(0, Math.min(1, Number.isFinite(scale) ? scale : 0.3))
+        this.effectScale = Math.max(0, Math.min(1, Number.isFinite(scale) ? scale : 1))
         return this.effectScale
     }
 
@@ -386,10 +407,13 @@ export class FilterManager {
      * @param secPerBeat 当前砖的 60/BPM（秒）
      */
     public handleEvent(event: any, now: number, secPerBeat: number): void {
+        // 针对特定装饰的 SetFilterAdvanced 不能盖成全屏相机滤镜
+        if (event?.targetType === 'Decoration' || event?.targetType === 1) return
+        const isAdvanced = event?.eventType === 'SetFilterAdvanced'
         const raw = event?.filter ?? event?.filterType
         const definition = getFilterDefinition(raw)
         const officialName = definition?.name ?? (typeof raw === 'string' ? raw.trim() : null)
-        const setFilterName = definition ? setFilterNameOfComponent(definition.name) : null
+        const setFilterName = !isAdvanced && definition ? setFilterNameOfComponent(definition.name) : null
         const kind = normalizeFilterKind(raw)
         const stateKey = officialName ?? kind ?? ''
         const enabled = parseEnabled(event?.enabled, true)
@@ -406,13 +430,25 @@ export class FilterManager {
         const hasGeneratedShader = !!(definition && GENERATED_FILTER_SOURCES[definition.name])
         if (!stateKey || (!kind && !hasGeneratedShader)) return
 
+        const completeFieldTweens = (s: FilterState): void => {
+            for (let i = 0; i < s.fieldTweens.length; i++) {
+                const tw = s.fieldTweens[i]
+                if (!tw) continue
+                if (s.fields[i]) {
+                    s.fields[i].value = [...tw.target] as [number, number, number, number]
+                }
+                s.fieldTweens[i] = null
+            }
+        }
+
         if (parseEnabled(event?.disableOthers, false)) {
-            for (const [other, state] of this.states) {
+            for (const [other, otherState] of this.states) {
                 if (other === stateKey) continue
-                state.enabled = false
-                state.intensity = 0
-                state.targetIntensity = 0
-                state.duration = 0
+                completeFieldTweens(otherState)
+                otherState.enabled = false
+                otherState.intensity = 0
+                otherState.targetIntensity = 0
+                otherState.duration = 0
             }
         }
 
@@ -424,6 +460,8 @@ export class FilterManager {
                 officialName,
                 definition,
                 fields: definition ? getFilterFieldDefaults(definition) : [],
+                initialized: false,
+                fieldTweens: [],
                 order: catalogOrder !== Number.MAX_SAFE_INTEGER
                     ? catalogOrder
                     : 1000 + this.advancedOrder++,
@@ -440,6 +478,10 @@ export class FilterManager {
             }
             this.states.set(stateKey, state!)
         } else {
+            if (!isAdvanced && state.duration > 0) {
+                state.intensity = state.targetIntensity
+                state.duration = 0
+            }
             state.officialName = officialName
             state.definition = definition
             state.setFilterName = setFilterName
@@ -448,19 +490,64 @@ export class FilterManager {
         }
         if (!state) return
 
-        // SetFilterAdvanced: 把 filterProperties 按 catalog 字段类型落到四 float 槽位。
-        // 目前只有已有 GLSL 的 kind 会真正参与绘制，但参数语义先完整保留。
-        if (definition) {
-            const props = parseFilterProperties(event?.filterProperties)
-            if (props) {
-                state.fields = state.fields.map((fv) => {
-                    const parsed = parseFilterFieldValue(fv.field, filterPropertyOf(props, fv.field))
-                    return parsed ? { field: fv.field, value: parsed } : fv
-                })
+        const duration = Math.max(0, Number(event?.duration) || 0) * Math.max(0, secPerBeat)
+        const easing = typeof event?.ease === 'string' ? event.ease : 'Linear'
+
+        if (isAdvanced) {
+            state.duration = 0
+            state.easing = easing
+            if (!enabled) {
+                completeFieldTweens(state)
+                state.enabled = false
+                state.intensity = 0
+                state.targetIntensity = 0
+                state.initialized = true
+                return
             }
+            if (definition) {
+                const props = parseFilterProperties(event?.filterProperties)
+                if (state.fieldTweens.length !== state.fields.length) {
+                    state.fieldTweens = new Array<FilterFieldTween | null>(state.fields.length).fill(null)
+                }
+                const wasEnabled = state.enabled
+                const wasInitialized = state.initialized
+                for (let i = 0; i < state.fields.length; i++) {
+                    const fv = state.fields[i]
+                    const existingTween = state.fieldTweens[i]
+                    if (existingTween) {
+                        fv.value = [...existingTween.target] as [number, number, number, number]
+                        state.fieldTweens[i] = null
+                    }
+                    const parsed = parseFilterFieldValue(fv.field, filterPropertyOf(props, fv.field))
+                    if (!parsed) {
+                        state.fieldTweens[i] = null
+                        continue
+                    }
+                    if (duration <= 0) {
+                        fv.value = parsed
+                        state.fieldTweens[i] = null
+                    } else {
+                        const start: [number, number, number, number] = (wasInitialized && wasEnabled)
+                            ? [fv.value[0], fv.value[1], fv.value[2], fv.value[3]]
+                            : (fv.field.kind === 'Color' ? [1, 1, 1, 1] : [0, 0, 0, 0])
+                        fv.value = [...start] as [number, number, number, number]
+                        state.fieldTweens[i] = {
+                            start,
+                            target: parsed,
+                            startTime: now,
+                            duration,
+                            easing,
+                            isInt: fv.field.kind === 'Int',
+                        }
+                    }
+                }
+            }
+            state.enabled = true
+            state.initialized = true
+            return
         }
 
-        const duration = Math.max(0, Number(event?.duration) || 0) * Math.max(0, secPerBeat)
+        state.fieldTweens = []
         // 原版 scrVfxPlus.filterDefaultValues：组件关着时开始补间，从这些
         // 默认强度起步（其余滤镜为 0）。Pixelate 初始 0.01 可避免 0 像素。
         const startIntensity = state.enabled
@@ -479,7 +566,7 @@ export class FilterManager {
             )
         }
         state.enabled = enabled
-        state.easing = typeof event?.ease === 'string' ? event.ease : 'Linear'
+        state.easing = easing
         state.startTime = now
         state.duration = duration
         state.startIntensity = enabled ? startIntensity : state.intensity
@@ -502,6 +589,26 @@ export class FilterManager {
             if (!state.enabled) {
                 state.intensity = 0
                 continue
+            }
+            if (state.fieldTweens.length > 0) {
+                for (let i = 0; i < state.fieldTweens.length; i++) {
+                    const tw = state.fieldTweens[i]
+                    const fv = state.fields[i]
+                    if (!tw || !fv) continue
+                    const p = tw.duration > 0
+                        ? Math.max(0, Math.min(1, (now - tw.startTime) / tw.duration))
+                        : 1
+                    const e = easeValue(tw.easing, p)
+                    const v = fv.value
+                    for (let k = 0; k < 4; k++) {
+                        v[k] = tw.start[k] + (tw.target[k] - tw.start[k]) * e
+                    }
+                    if (tw.isInt) v[0] = Math.round(v[0])
+                    if (p >= 1) {
+                        fv.value = [...tw.target] as [number, number, number, number]
+                        state.fieldTweens[i] = null
+                    }
+                }
             }
             if (state.duration <= 0) {
                 state.intensity = state.targetIntensity
@@ -578,42 +685,79 @@ export class FilterManager {
 
     private activeMaterial: RawShaderMaterial | null = null
 
+    /** Resolve an ADOUAC FilterLibrary texture name from generated binding or legacy map. */
+    private filterTextureName(officialName: string, uniform: string, bindingName: string | null): string | null {
+        if (bindingName) return bindingName
+        const mapped = LEGACY_FILTER_TEXTURES[officialName]?.[uniform]
+            ?? LEGACY_FILTER_TEXTURES[officialName.replace(/^CameraFilterPackLegacy_/, 'CameraFilterPack_')]?.[uniform]
+            ?? LEGACY_FILTER_TEXTURES[officialName.replace(/^CameraFilterPack_/, 'CameraFilterPackLegacy_')]?.[uniform]
+        return mapped ?? null
+    }
+
     /** Load an ADOUAC FilterLibrary texture from public/filters once. */
     private filterTexture(name: string): Texture {
         const cached = this.filterTextures.get(name)
         if (cached) return cached
-        const base = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/')
+        const base = ((import.meta.env && import.meta.env.BASE_URL) || '/').replace(/\/?$/, '/')
         const texture = this.textureLoader.load(`${base}filters/${name}.png`)
-        texture.colorSpace = SRGBColorSpace
+        // All generated filter shaders operate in Gamma/sRGB space; avoid hardware sRGB->linear
+        // decode darkening neutral 0.5 overlays (e.g. VHS1) to 0.214 linear.
+        texture.colorSpace = NoColorSpace
         texture.generateMipmaps = false
         texture.minFilter = LinearFilter
         texture.magFilter = LinearFilter
-        texture.wrapS = ClampToEdgeWrapping
-        texture.wrapT = ClampToEdgeWrapping
+        texture.wrapS = RepeatWrapping
+        texture.wrapT = RepeatWrapping
         this.filterTextures.set(name, texture)
         return texture
     }
 
-    private filterTextureName(
-        officialName: string,
-        uniform: string,
-        bindingName: string | null,
-    ): string | null {
-        if (bindingName) return bindingName
-        return LEGACY_FILTER_TEXTURES[officialName]?.[uniform] ?? null
+    private wrappedTimeX(): number {
+        return 1 + (((this.now % 100) + 100) % 100)
     }
 
-    private bindGeneratedUniforms(
-        state: FilterState,
-        material: RawShaderMaterial,
-        source: Texture,
-    ): void {
+    private ensureSmallTarget(width: number, height: number, nearest: boolean): WebGLRenderTarget {
+        const w = Math.max(1, Math.floor(width))
+        const h = Math.max(1, Math.floor(height))
+        if (
+            this.smallTarget
+            && this.smallTarget.width === w
+            && this.smallTarget.height === h
+            && this.smallTargetNearest === nearest
+        ) {
+            return this.smallTarget
+        }
+        this.smallTarget?.dispose()
+        const filterMode = nearest ? NearestFilter : LinearFilter
+        const rt = new WebGLRenderTarget(w, h, {
+            stencilBuffer: false,
+            depthBuffer: false,
+            format: RGBAFormat,
+            minFilter: filterMode,
+            magFilter: filterMode,
+            wrapS: ClampToEdgeWrapping,
+            wrapT: ClampToEdgeWrapping,
+            generateMipmaps: false,
+        })
+        rt.texture.generateMipmaps = false
+        rt.texture.minFilter = filterMode
+        rt.texture.magFilter = filterMode
+        this.smallTarget = rt
+        this.smallTargetNearest = nearest
+        return rt
+    }
+
+    private fieldValue(state: FilterState, name: string, fallback = 0): number {
+        const found = state.fields.find(f => f.field.name === name)
+        return found ? found.value[0] : fallback
+    }
+
+    private initBaseUniforms(material: RawShaderMaterial, source: Texture, w: number, h: number): void {
+        const timeX = this.wrappedTimeX()
         this.activeMaterial = material
-        const w = this.width || 1
-        const h = this.height || 1
         this.setUniform('_MainTex', source)
         this.setUniform('_Time', new Vector4(this.now / 20, this.now, this.now * 2, this.now * 3))
-        this.setUniform('_TimeX', this.now)
+        this.setUniform('_TimeX', timeX)
         this.setUniform('_ScreenResolution', new Vector4(w, h, 0, 0))
         this.setUniform('_ScreenParams', new Vector4(w, h, 1 + 1 / w, 1 + 1 / h))
         for (const [name] of Object.entries(material.uniforms)) {
@@ -621,8 +765,22 @@ export class FilterManager {
                 this.setUniform(name, new Vector4(1 / w, 1 / h, w, h))
             }
         }
+    }
+
+    private bindGeneratedUniforms(
+        state: FilterState,
+        material: RawShaderMaterial,
+        source: Texture,
+    ): void {
+        const w = this.width || 1
+        const h = this.height || 1
+        const timeX = this.wrappedTimeX()
+        this.initBaseUniforms(material, source, w, h)
 
         const official = state.officialName ?? ''
+        const isPixelisation =
+            official === 'CameraFilterPackLegacy_Pixel_Pixelisation'
+            || official === 'CameraFilterPack_Pixel_Pixelisation'
         const bindings = GENERATED_FILTER_BINDINGS[official]
             ?? GENERATED_FILTER_BINDINGS[official.replace(/^CameraFilterPackLegacy_/, 'CameraFilterPack_')]
             ?? GENERATED_FILTER_BINDINGS[official.replace(/^CameraFilterPack_/, 'CameraFilterPackLegacy_')]
@@ -632,13 +790,29 @@ export class FilterManager {
                 if (binding.kind === 'field') {
                     const field = state.fields[binding.index]
                     if (!field) continue
-                    if (binding.uniformKind === 'float') this.setUniform(uniform, field.value[0])
-                    else this.setUniform(uniform, new Vector4(...field.value))
+                    if (binding.uniformKind === 'float') {
+                        const comp = binding.component ?? 0
+                        let val = field.value[comp] ?? 0
+                        if (binding.op === 'round02') val = Math.round(val / 0.2) * 0.2
+                        else if (binding.op === 'trunc') val = Math.trunc(val)
+                        else if (binding.op === 'div100') val = val / 100
+                        else if (binding.op === 'oneMinus') val = 1 - val
+                        else if (binding.op === 'twoMinus') val = 2 - val
+                        else if (binding.op === 'neg') val = -val
+                        else if (binding.op === 'bool01') val = val !== 0 ? 1 : 0
+                        // Pixelisation divides 512.0 by _Val/_Val2/_Val3; guard against 0 -> Inf/NaN.
+                        if (isPixelisation && (!Number.isFinite(val) || Math.abs(val) < 1e-3)) {
+                            val = val < 0 ? -1e-3 : 1e-3
+                        }
+                        this.setUniform(uniform, val)
+                    } else {
+                        this.setUniform(uniform, new Vector4(...field.value))
+                    }
                 } else if (binding.kind === 'constant') {
                     if (binding.uniformKind === 'float') this.setUniform(uniform, binding.value)
                     else this.setUniform(uniform, new Vector4(binding.value, binding.value, binding.value, binding.value))
                 } else if (binding.kind === 'time') {
-                    this.setUniform(uniform, this.now)
+                    this.setUniform(uniform, timeX)
                 } else if (binding.kind === 'screenResolution') {
                     this.setUniform(uniform, new Vector4(w, h, 0, 0))
                 } else if (binding.kind === 'screenSize') {
@@ -665,6 +839,117 @@ export class FilterManager {
             this.setUniform(u.name, name ? this.filterTexture(name) : null)
         }
         this.activeMaterial = null
+    }
+
+    /**
+     * Multi-pass / downsampled filters from ADOUAC FilterPrograms.Manual.cs.
+     * Returns true if handled here, false to fall back to generic single-pass blit.
+     */
+    private renderManualFilter(
+        renderer: WebGLRenderer,
+        state: FilterState,
+        material: RawShaderMaterial,
+        source: Texture,
+        destination: WebGLRenderTarget | null,
+    ): boolean {
+        const official = state.officialName ?? ''
+        const w = this.width || 1
+        const h = this.height || 1
+
+        switch (official) {
+            case 'CameraFilterPackLegacy_Real_VHS':
+            case 'CameraFilterPack_Real_VHS': {
+                this.initBaseUniforms(material, source, w, h)
+                this.setUniform('VHS', this.filterTexture('CameraFilterPack_VHS1'))
+                this.setUniform('VHS2', this.filterTexture('CameraFilterPack_VHS2'))
+                this.setUniform('TRACKING', this.fieldValue(state, 'TRACKING', 0.212))
+                this.setUniform('JITTER', this.fieldValue(state, 'JITTER', 1))
+                this.setUniform('GLITCH', this.fieldValue(state, 'GLITCH', 1))
+                this.setUniform('NOISE', this.fieldValue(state, 'NOISE', 1))
+                this.setUniform('Brightness', this.fieldValue(state, 'Brightness', 0))
+                this.setUniform('CONTRAST', 1 - this.fieldValue(state, 'Constrast', 1))
+                this.activeMaterial = null
+                const small = this.ensureSmallTarget(382, 576, false)
+                this.draw(renderer, material, source, small)
+                this.setMaterialSize(this.copyMaterial)
+                this.draw(renderer, this.copyMaterial, small.texture, destination)
+                return true
+            }
+            case 'CameraFilterPackLegacy_Blur_Blurry':
+            case 'CameraFilterPack_Blur_Blurry': {
+                const fast = Math.max(1, Math.trunc(this.fieldValue(state, 'FastFilter', 2)))
+                const sw = Math.max(1, Math.floor(w / fast))
+                const sh = Math.max(1, Math.floor(h / fast))
+                this.initBaseUniforms(material, source, sw, sh)
+                this.setUniform('_Amount', this.fieldValue(state, 'Amount', 2))
+                this.activeMaterial = null
+                if (fast > 1) {
+                    const small = this.ensureSmallTarget(sw, sh, false)
+                    this.draw(renderer, material, source, small)
+                    this.setMaterialSize(this.copyMaterial)
+                    this.draw(renderer, this.copyMaterial, small.texture, destination)
+                } else {
+                    this.draw(renderer, material, source, destination)
+                }
+                return true
+            }
+            case 'CameraFilterPackLegacy_Blur_GaussianBlur': {
+                const size = this.fieldValue(state, 'Size', 1)
+                this.initBaseUniforms(material, source, w, h)
+                this.setUniform('_Distortion', size)
+                this.setUniform('_BlurDirection', new Vector4(1, 0, 0, 0))
+                this.activeMaterial = null
+                const mid = this.manualTarget!
+                this.draw(renderer, material, source, mid)
+                this.initBaseUniforms(material, mid.texture, w, h)
+                this.setUniform('_Distortion', size)
+                this.setUniform('_BlurDirection', new Vector4(0, 1, 0, 0))
+                this.activeMaterial = null
+                this.draw(renderer, material, mid.texture, destination)
+                return true
+            }
+            case 'CameraFilterPackLegacy_FX_8bits_gb':
+            case 'CameraFilterPack_FX_8bits_gb':
+            case 'CameraFilterPack_FX_8bits': {
+                const rawBright = this.fieldValue(state, 'Brightness', 0)
+                const brightness = rawBright === 0 ? 0.001 : rawBright
+                const sw = official === 'CameraFilterPack_FX_8bits'
+                    ? Math.max(1, Math.trunc(this.fieldValue(state, 'ResolutionX', 160)))
+                    : 160
+                const sh = official === 'CameraFilterPack_FX_8bits'
+                    ? Math.max(1, Math.trunc(this.fieldValue(state, 'ResolutionY', 240)))
+                    : 144
+                this.initBaseUniforms(material, source, w, h)
+                this.setUniform('_Distortion', brightness)
+                this.activeMaterial = null
+                const small = this.ensureSmallTarget(sw, sh, true)
+                this.draw(renderer, material, source, small)
+                this.setMaterialSize(this.copyMaterial)
+                this.draw(renderer, this.copyMaterial, small.texture, destination)
+                return true
+            }
+            case 'CameraFilterPack_Blur_Movie': {
+                const fast = Math.trunc(this.fieldValue(state, 'FastFilter', 2))
+                const denom = Math.max(fast, 1)
+                const sw = Math.max(1, Math.floor(w / denom))
+                const sh = Math.max(1, Math.floor(h / denom))
+                this.initBaseUniforms(material, source, sw, sh)
+                this.setUniform('_Radius', this.fieldValue(state, 'Radius', 150) / denom)
+                this.setUniform('_Factor', this.fieldValue(state, 'Factor', 200))
+                this.activeMaterial = null
+                if (fast > 1) {
+                    const small = this.ensureSmallTarget(sw, sh, false)
+                    this.draw(renderer, material, source, small)
+                    this.setMaterialSize(this.copyMaterial)
+                    this.draw(renderer, this.copyMaterial, small.texture, destination)
+                } else {
+                    this.draw(renderer, material, source, destination)
+                }
+                return true
+            }
+            default:
+                return false
+        }
     }
 
     private draw(
@@ -741,19 +1026,23 @@ export class FilterManager {
 
                 const nativeMaterial = state.shaderMaterial
                 const material = nativeMaterial ?? this.materials.get(state.kind)!
-                if (nativeMaterial) {
-                    this.bindGeneratedUniforms(state, nativeMaterial, source)
-                } else {
-                    material.uniforms.u_intensity.value = mapFilterIntensity(state.kind, state.intensity)
-                    material.uniforms.u_time.value = this.now
-                    this.setMaterialSize(material as ShaderMaterial)
-                }
-
                 const last = i === active.length - 1
                 const bloomAfterAll = last && !bloomDone
                 const intermediate = (i % 2 === 0 ? this.pingTarget : this.pongTarget)!
                 const target = last ? (bloomAfterAll ? intermediate : finalTarget) : intermediate
-                this.draw(renderer, material, source, target)
+
+                if (nativeMaterial && this.renderManualFilter(renderer, state, nativeMaterial, source, target)) {
+                    // Handled by manual multi-pass / downsampled blit
+                } else {
+                    if (nativeMaterial) {
+                        this.bindGeneratedUniforms(state, nativeMaterial, source)
+                    } else {
+                        material.uniforms.u_intensity.value = mapFilterIntensity(state.kind, state.intensity)
+                        material.uniforms.u_time.value = this.now
+                        this.setMaterialSize(material as ShaderMaterial)
+                    }
+                    this.draw(renderer, material, source, target)
+                }
                 if (!last) source = intermediate.texture
                 else if (bloomAfterAll) source = intermediate.texture
             }
@@ -783,6 +1072,8 @@ export class FilterManager {
         this.originalTarget?.dispose()
         this.resultTarget?.dispose()
         this.bloomChainTarget?.dispose()
+        this.manualTarget?.dispose()
+        this.smallTarget?.dispose()
         this.inputTarget = null
         this.bloomTarget = null
         this.pingTarget = null
@@ -790,6 +1081,8 @@ export class FilterManager {
         this.originalTarget = null
         this.resultTarget = null
         this.bloomChainTarget = null
+        this.manualTarget = null
+        this.smallTarget = null
     }
 
     public dispose(): void {

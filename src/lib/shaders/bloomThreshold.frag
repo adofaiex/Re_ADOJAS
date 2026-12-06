@@ -1,5 +1,6 @@
 uniform sampler2D tDiffuse;
 uniform float threshold;
+uniform float uSourceIsLinear;
 varying vec2 vUv;
 
 // sRGB 传递函数：场景 RT 是线性值，而官方 VideoBloom 工作在 Unity 的
@@ -14,7 +15,7 @@ vec3 linearToSRGB(vec3 c) {
 // （注意：不是 color * luminance）。
 void main() {
     vec4 c = texture2D(tDiffuse, vUv);
-    vec3 srgb = linearToSRGB(c.rgb);
+    vec3 srgb = uSourceIsLinear > 0.5 ? linearToSRGB(c.rgb) : c.rgb;
     float lum = dot(srgb, vec3(0.3, 0.59, 0.11));
     gl_FragColor = lum < threshold ? vec4(0.0, 0.0, 0.0, 0.0) : vec4(srgb, c.a);
 }

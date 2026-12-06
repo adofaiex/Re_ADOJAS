@@ -44,7 +44,7 @@ export interface IPlayer {
   setOGGCompression(enabled: boolean): void;
   setZoom(zoom: number): void;
   loadMusic(src: string): void;
-  registerDecorationImage?(filename: string, url: string): void;
+  registerDecorationImage?(filename: string, url: string, blob?: Blob, deferLoad?: boolean): void;
   registerCustomBGImage?(filename: string, url: string): void;
   preloadDecorationTextures?(): Promise<number>;
 }

@@ -79,23 +79,29 @@ async function downscaleBitmap(src: ImageBitmap, maxDim: number): Promise<ImageB
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(src, 0, 0, cw, ch);
     src.close();
-    return createImageBitmap(canvas);
+    return createImageBitmap(canvas, { premultiplyAlpha: 'none' });
 }
 
 /**
- * 受控纹理加载：fetch → 头部探尺寸 → 超限解码即缩放 → 位图直传。
+ * 受控纹理加载：fetch/directBlob → 头部探尺寸 → 超限解码即缩放 → 位图直传。
  * 返回的纹理已配置 sRGB、Linear 过滤、无 mipmap（调用方可在首次渲染前改）。
  * 失败返回 null。
  */
-export async function loadCompressedTexture(url: string, maxDim: number = MAX_TEX_DIMENSION): Promise<Texture | null> {
+export async function loadCompressedTexture(
+    url: string,
+    maxDim: number = MAX_TEX_DIMENSION,
+    directBlob?: Blob,
+): Promise<Texture | null> {
     try {
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const blob = await res.blob();
-
         let bitmap: ImageBitmap;
         let origW = 0, origH = 0;
         try {
+            let blob = directBlob;
+            if (!blob) {
+                const res = await fetch(url);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                blob = await res.blob();
+            }
             // 先探测尺寸：超限才带 resize 解码，避免无谓的重采样开销
             const head = new Uint8Array(await blob.slice(0, 64 * 1024).arrayBuffer());
             const dims = sniffImageDimensions(head);
@@ -119,14 +125,16 @@ export async function loadCompressedTexture(url: string, maxDim: number = MAX_TE
             } else if (dims) {
                 bitmap = await createImageBitmap(blob, { premultiplyAlpha: 'none', imageOrientation: 'flipY' });
             } else {
-                // 头部无法识别的格式：解码后按需 canvas 缩放
-                bitmap = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+                // 头部无法识别的格式（如 EXIF/ICC > 64KB 的 JPEG）：先记录原始尺寸再按需 canvas 缩放
+                bitmap = await createImageBitmap(blob, { premultiplyAlpha: 'none', imageOrientation: 'flipY' });
+                origW = bitmap.width;
+                origH = bitmap.height;
                 if (Math.max(bitmap.width, bitmap.height) > maxDim) {
                     bitmap = await downscaleBitmap(bitmap, maxDim);
                 }
             }
         } catch {
-            // createImageBitmap 失败/不可用（超大图、老浏览器）：退回 <img> 解码 + canvas 缩放。
+            // fetch(blob) 或 createImageBitmap 失败（超大图、老浏览器、IPC 瞬时失败）：退回 <img> 解码 + canvas 缩放。
             // 关键：**必须仍然缩到 maxDim**，否则超过 GPU 上限的图会直接上传失败/爆显存。
             return await new Promise<Texture | null>((resolve) => {
                 const img = new Image();
@@ -156,6 +164,7 @@ export async function loadCompressedTexture(url: string, maxDim: number = MAX_TE
                     tex.generateMipmaps = false;
                     tex.minFilter = LinearFilter;
                     tex.magFilter = LinearFilter;
+                    tex.needsUpdate = true;
                     resolve(tex);
                 };
                 img.onerror = () => resolve(null);

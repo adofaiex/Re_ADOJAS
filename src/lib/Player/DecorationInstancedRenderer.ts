@@ -25,6 +25,7 @@ const decoFrag = /* glsl */`
 uniform sampler2D uMap;
 uniform vec2 uUvOffset;
 uniform vec2 uUvRepeat;
+uniform float uPremultiply;
 varying vec2 vUv;
 varying vec3 vColor;
 varying float vOpacity;
@@ -34,7 +35,9 @@ void main() {
   vec4 tex = texture2D(uMap, vUv * uUvRepeat + uUvOffset);
   float a = tex.a * vOpacity;
   if (a < 0.004) discard;
-  gl_FragColor = vec4(tex.rgb * vColor, a);
+  vec3 rgb = tex.rgb * vColor;
+  if (uPremultiply > 0.5) rgb *= a;
+  gl_FragColor = vec4(rgb, a);
   #include <colorspace_fragment>
 }
 `;
@@ -105,6 +108,7 @@ export class DecorationInstancedRenderer {
         uMap: { value: tex },
         uUvOffset: { value: new Vector2(0, 0) },
         uUvRepeat: { value: new Vector2(repeatX, repeatY) },
+        uPremultiply: { value: blending === MultiplyBlending ? 1 : 0 },
       },
       vertexShader: decoVert,
       fragmentShader: decoFrag,

@@ -86,10 +86,12 @@ export class Player implements IPlayer {
   // updateDecorations 每帧复用的临时对象，避免逐帧分配（options 字面量 + Vector2）。
   private _decRedPos = new Vector2();
   private _decBluePos = new Vector2();
+  private _decGreenPos = new Vector2();
   private _decPlayerPos = new Vector2();
   private _decPlanetPositions: NonNullable<DecorationRuntimeContext['planetPositions']> = {
     [DecPlacementType.RedPlanet]: this._decRedPos,
     [DecPlacementType.BluePlanet]: this._decBluePos,
+    [DecPlacementType.GreenPlanet]: this._decGreenPos,
   };
   private _decOptions: DecorationRuntimeContext = {
     viewportWidth: 0,
@@ -448,6 +450,8 @@ export class Player implements IPlayer {
   private bloomEffect: BloomEffect | null = null;
   /** SetFilter 后处理；实现全部在 src/lib/Filters，不混入 Player。 */
   private filterManager: FilterManager | null = null;
+  /** plane="Background" 的后处理链（仅作用于背景图/背景装饰，不遮挡轨道与球）。 */
+  private bgFilterManager: FilterManager | null = null;
   /** HallOfMirrors 屏幕效果；实现全部在 src/lib/ScreenEffects。 */
   private hallOfMirrors: HallOfMirrors | null = null;
   private homEnabled = false;
@@ -456,6 +460,17 @@ export class Player implements IPlayer {
   private bloomThreshold: number = 50;
   private bloomIntensity: number = 100;
   private bloomColor: string = 'ffffff';
+  private bloomTween: {
+    startTime: number;
+    duration: number;
+    ease: string;
+    startThreshold: number;
+    targetThreshold: number;
+    startIntensity: number;
+    targetIntensity: number;
+    startColor: [number, number, number];
+    targetColor: [number, number, number];
+  } | null = null;
   
   // Flash Effect
   private flashEffect: FlashEffect | null = null;
@@ -510,7 +525,9 @@ export class Player implements IPlayer {
   private backgroundBaseGroup: Group = new Group();
   private backgroundBaseRT: WebGLRenderTarget | null = null;
   private backgroundFinalRT: WebGLRenderTarget | null = null;
+  private backgroundFilteredRT: WebGLRenderTarget | null = null;
   private backgroundPassEnabled = false;
+  private _drawBufSize: Vector2 = new Vector2();
 
   // Renderer state
   private isRestoringContext: boolean = false;
@@ -3499,7 +3516,16 @@ export class Player implements IPlayer {
                     // 原版只在有下一砖且非 midspin 的 floor 上应用 Pause 的
                     // extraBeats；midspin 的 Pause 不应延长/加转。
                     if (dirRaw !== 999) {
-                        extraRotation += (event.duration || 0) / 2.0;
+                        // 官方旧版 LevelData 的 Pause 迁移/兼容规则：对“被迫
+                        // turnaround”的发卡弯（角度 360°），Pause duration 要减 1。
+                        // 例：本谱 floor1788 = 发卡弯 + Pause1；官方只按 2 拍走，
+                        // 老实现按 3 拍走 → 正好慢 1 拍。普通 Pause 不变。
+                        const rel = tileAngleOr(tiles, i, 180);
+                        const isForcedTurnaround = Math.abs(Math.abs(rel) - 360) < 0.01;
+                        const dur = isForcedTurnaround
+                            ? Math.max(0, (event.duration || 0) - 1)
+                            : (event.duration || 0);
+                        extraRotation += dur / 2.0;
                     }
                 } else if (event.eventType === 'AutoPlayTiles') {
                     autoPlayTiles = event.enabled !== false;
@@ -3761,18 +3787,23 @@ export class Player implements IPlayer {
 
     // Initialize Bloom / Filters (WebGL only)
     if (this.rendererType === 'webgl') {
+      const fw = this.container?.clientWidth || window.innerWidth;
+      const fh = this.container?.clientHeight || window.innerHeight;
       this.bloomEffect = new BloomEffect();
+      this.bloomEffect.setSize(fw, fh);
       this.filterManager?.dispose();
       this.filterManager = new FilterManager();
       this.filterManager.onBloom = (enabled, intensity) => {
         this.bloomEnabled = enabled;
+        this.bloomTween = null;
         this.bloomIntensity = intensity * 100;
         this.bloomEffect?.setEnabled(enabled);
         this.bloomEffect?.setIntensity(this.bloomIntensity / 100);
       };
-      const fw = this.container?.clientWidth || window.innerWidth;
-      const fh = this.container?.clientHeight || window.innerHeight;
       this.filterManager.setSize(fw, fh);
+      this.bgFilterManager?.dispose();
+      this.bgFilterManager = new FilterManager();
+      this.bgFilterManager.setSize(fw, fh);
       this.hallOfMirrors?.dispose();
       this.hallOfMirrors = new HallOfMirrors();
       this.hallOfMirrors.setSize(fw, fh);
@@ -4926,9 +4957,13 @@ export class Player implements IPlayer {
     // Handle rewind side effects
     if (this.timelineManager.isRewound(t0)) {
       this.bloomEnabled = false;
+      this.bloomTween = null;
+      this.bloomEffect?.setEnabled(false);
       this.filterManager?.reset();
+      this.bgFilterManager?.reset();
       this.tileColorManager?.initTileColors();
       this.tiles?.forEach((_, id) => this.updateTileMeshColor(parseInt(id)));
+      this.decorationManager?.resetParticlesOnRewind();
     }
 
     // 倒计时 HUD + sndHat tick（预启动倒计时由上方 hold 分支处理，此处仅正常倒计时）
@@ -4939,7 +4974,7 @@ export class Player implements IPlayer {
       const tP = performance.now();
       for (const ev of triggeredEvents) {
         switch (ev.eventType) {
-          case 'Bloom': this.processBloomEvent(ev); break;
+          case 'Bloom': this.processBloomEvent(ev, t0); break;
           case 'HallOfMirrors': this.processHallOfMirrorsEvent(ev); break;
           case 'SetFilter':
           case 'SetFilterAdvanced': this.processFilterEvent(ev, t0); break;
@@ -4957,6 +4992,8 @@ export class Player implements IPlayer {
         }
       }
       this.filterManager?.update(t0);
+      this.bgFilterManager?.update(t0);
+      this.updateBloom(t0);
       this.perfAdd('events', performance.now() - tP);
     }
 
@@ -5113,6 +5150,13 @@ export class Player implements IPlayer {
       planetPositions[DecPlacementType.BluePlanet] = this._decBluePos;
     } else {
       planetPositions[DecPlacementType.BluePlanet] = undefined;
+    }
+    const planetGreen = this.planetsById[2];
+    if (planetGreen) {
+      this._decGreenPos.set(planetGreen.position.x, planetGreen.position.y);
+      planetPositions[DecPlacementType.GreenPlanet] = this._decGreenPos;
+    } else {
+      planetPositions[DecPlacementType.GreenPlanet] = undefined;
     }
 
     // relativeTo: Player = 玩家正在控制的球（列表中的"移动星"）。
@@ -5316,6 +5360,15 @@ export class Player implements IPlayer {
         const shake = this.shakeScreen.update(this.elapsedTime / 1000);
         this.camera.position.x += shake.x;
         this.camera.position.y += shake.y;
+        if ((shake.x !== 0 || shake.y !== 0) && this.decorationManager && this._decorationsBuilt) {
+          this.decorationManager.syncCameraShake(
+            this.camera.position,
+            this.camera.rotation.z,
+            this.camera.zoom,
+            this.adoZoom,
+            this._decOptions,
+          );
+        }
       }
       
       const _glT = performance.now();
@@ -5360,53 +5413,89 @@ export class Player implements IPlayer {
         const bloomActive = this.bloomEnabled && !isWebGPU
           && !!this.bloomEffect && this.bloomEffect.getEnabled();
         const filtersActive = !isWebGPU && !!this.filterManager && this.filterManager.hasActive();
-        const finalTarget = backdropReady ? this.backdropRT : null;
+
+        // 若存在前景 BackdropBlend（Overlay/SoftLight/Difference/Screen/LinearDodge/Multiply），
+        // 先把主场景渲染进 backdropRT（线性空间），再把 backdropRT + backdropScene 合成到
+        // 滤镜/Bloom 的输入 RT（或屏幕）——这样前景混合装饰也能正常受 Bloom 与相机滤镜影响，
+        // 且避免把 backdropRT 设为 SRGBColorSpace 导致的双重 Gamma 编码。
+        const renderWithBackdrop = (target: WebGLRenderTarget | null, tw: number, th: number): void => {
+          if (backgroundTexture) this.renderMainOverBackground(this.backdropRT!, backgroundTexture);
+          else this.renderSceneWithHallOfMirrors(this.backdropRT!, true);
+          const renderer = this.renderer as WebGLRenderer;
+          renderer.setRenderTarget(target);
+          this.blitPass!.render(renderer, this.backdropRT!.texture, this.blitCamera!);
+          renderer.clear(false, true, true);
+          this.decorationManager!.updateBackdropUniforms(this.backdropRT!.texture, tw, th);
+          const oldAutoClear = renderer.autoClear;
+          renderer.autoClear = false;
+          try {
+            renderer.render(this.decorationManager!.getBackdropScene(), this.camera);
+          } finally {
+            renderer.autoClear = oldAutoClear;
+          }
+        };
 
         if (filtersActive) {
           // 滤镜链自己管理 source/ping-pong RT；主场景先写进 source。
           const fm = this.filterManager!;
-          const vw = this.container?.clientWidth || window.innerWidth;
-          const vh = this.container?.clientHeight || window.innerHeight;
-          fm.setSize(vw, vh);
+          const glRenderer = this.renderer as WebGLRenderer;
+          glRenderer.getDrawingBufferSize(this._drawBufSize);
+          const dbw = Math.max(1, this._drawBufSize.x);
+          const dbh = Math.max(1, this._drawBufSize.y);
+          fm.setSize(dbw, dbh);
           const input = fm.getInputTarget();
-          if (backgroundTexture) this.renderMainOverBackground(input, backgroundTexture);
+          if (backdropReady) renderWithBackdrop(input, input.width, input.height);
+          else if (backgroundTexture) this.renderMainOverBackground(input, backgroundTexture);
           else this.renderSceneWithHallOfMirrors(input, true);
 
           // Bloom is a fixed slot in ADOUAC ForegroundOrder (after EightiesTV),
-          // not an always-first/always-last effect.
+          // not an always-first/always-last effect. FilterManager 已将输入转为 sRGB。
           fm.bloomChain = bloomActive ? {
             order: BLOOM_FILTER_ORDER,
             enabled: true,
             render: (r, src, dst) => {
-              this.bloomEffect!.render(r, src, dst);
+              this.bloomEffect!.render(r, src, dst, false);
               return dst?.texture ?? null;
             },
           } : null;
-          fm.render(this.renderer as WebGLRenderer, input.texture, finalTarget, true);
+          fm.render(glRenderer, input.texture, null, true);
           fm.bloomChain = null;
         } else if (bloomActive) {
+          const glRenderer = this.renderer as WebGLRenderer;
+          glRenderer.getDrawingBufferSize(this._drawBufSize);
+          const dbw = Math.max(1, this._drawBufSize.x);
+          const dbh = Math.max(1, this._drawBufSize.y);
           if (!this.renderTarget) {
             this.renderTarget = new WebGLRenderTarget(
-              this.container?.clientWidth || window.innerWidth,
-              this.container?.clientHeight || window.innerHeight,
+              dbw,
+              dbh,
               { stencilBuffer: true }, // 遮罩 (stencil) 需要；否则 bloom 开启时遮罩全部失效
             );
+          } else if (this.renderTarget.width !== dbw || this.renderTarget.height !== dbh) {
+            this.renderTarget.setSize(dbw, dbh);
           }
-          
-          if (backgroundTexture) this.renderMainOverBackground(this.renderTarget!, backgroundTexture);
-          else this.renderSceneWithHallOfMirrors(this.renderTarget, true);
-          // bloom 合成输出：backdrop 激活时必须写进 backdropRT（随后 blit 上屏 + 叠背景混合装饰）。
-          // 注意目标要通过参数传给 bloom —— 它内部渲染时会自行 setRenderTarget，
-          // 只在外面 setRenderTarget 会被覆盖，导致 backdropRT 全空、blit 出黑屏。
+          this.bloomEffect!.setSize(dbw, dbh);
+          if (backdropReady) {
+            renderWithBackdrop(this.renderTarget, this.renderTarget.width, this.renderTarget.height);
+          } else if (backgroundTexture) {
+            this.renderMainOverBackground(this.renderTarget!, backgroundTexture);
+          } else {
+            this.renderSceneWithHallOfMirrors(this.renderTarget, true);
+          }
           this.bloomEffect!.render(
             this.renderer as WebGLRenderer,
             this.renderTarget.texture,
-            finalTarget,
+            null,
+            true,
           );
         } else if (backdropReady) {
-          if (backgroundTexture) this.renderMainOverBackground(this.backdropRT, backgroundTexture);
-          else this.renderSceneWithHallOfMirrors(this.backdropRT, true);
-          this.renderer.setRenderTarget(null);
+          const renderer = this.renderer as WebGLRenderer;
+          renderer.getDrawingBufferSize(this._drawBufSize);
+          renderWithBackdrop(
+            null,
+            Math.max(1, this._drawBufSize.x),
+            Math.max(1, this._drawBufSize.y),
+          );
         } else {
           if (backgroundTexture) {
             this.renderMainOverBackground(null, backgroundTexture);
@@ -5417,21 +5506,6 @@ export class Player implements IPlayer {
           } else {
             this.renderSceneWithHallOfMirrors(null, false);
           }
-        }
-
-        if (backdropReady) {
-          // 主场景结果 → 屏幕。必须显式把渲染目标切回屏幕：bloom 合成的最后一步是在
-          // backdropRT 上渲染的，若此时直接 blit/叠装饰，就会在采样 backdropRT.texture 的
-          // 同时写进 backdropRT → "Feedback loop formed between Framebuffer and active Texture"。
-          this.renderer.setRenderTarget(null);
-          this.blitPass!.render(this.renderer as WebGLRenderer, this.backdropRT!.texture, this.blitCamera!);
-          // 背景混合装饰单独一遍：着色器按屏幕坐标采样上面那张 RT 作为 backdrop
-          this.decorationManager!.updateBackdropUniforms(
-            this.backdropRT!.texture, this.backdropRT!.width, this.backdropRT!.height);
-          const oldAutoClear = this.renderer.autoClear;
-          this.renderer.autoClear = false;
-          this.renderer.render(this.decorationManager!.getBackdropScene(), this.camera);
-          this.renderer.autoClear = oldAutoClear;
         }
         
         // Foreground 闪光叠在最上层（Background 已随主场景画在砖块下面）
@@ -5679,43 +5753,111 @@ export class Player implements IPlayer {
   }
 
   private processFilterEvent(event: any, eventTimeSec: number): void {
-      if (!this.filterManager) return;
+      if (event?.targetType === 'Decoration' || event?.targetType === 1) return;
+      const isBgPlane = event?.plane === 'Background' || event?.plane === 1;
+      const mgr = isBgPlane ? this.bgFilterManager : this.filterManager;
+      if (!mgr) return;
       const floor = Number(event?.floor ?? 0);
       const bpm = this.tileBPM[floor] || 100;
       // 官方 duration 以当前砖的 crotchet 为单位；songPitch 与判定/装饰事件一致。
       const secPerBeat = (60 / bpm) / Math.max(0.1, this.songPitch);
-      this.filterManager.handleEvent(event, eventTimeSec, secPerBeat);
+      mgr.handleEvent(event, eventTimeSec, secPerBeat);
   }
 
-  private processBloomEvent(event: any): void {
-      const enabled = event.enabled;
-      
-      if (enabled === true || enabled === 'Enabled' || enabled === '') {
-          this.bloomEnabled = true;
-          if (event.threshold !== undefined) this.bloomThreshold = event.threshold;
-          if (event.intensity !== undefined) this.bloomIntensity = event.intensity;
-          if (event.color !== undefined) {
-              if (Array.isArray(event.color)) {
-                  const r = Math.round(event.color[0] * 255).toString(16).padStart(2, '0');
-                  const g = Math.round(event.color[1] * 255).toString(16).padStart(2, '0');
-                  const b = Math.round(event.color[2] * 255).toString(16).padStart(2, '0');
-                  this.bloomColor = r + g + b;
-              } else if (typeof event.color === 'string') {
-                  this.bloomColor = event.color.replace('#', '');
-              } else {
-                  this.bloomColor = 'ffffff';
-              }
-          }
-      } else if (enabled === false || enabled === 'Disabled') {
-          this.bloomEnabled = false;
+  private static parseBloomRgb01(raw: any): [number, number, number] {
+      if (Array.isArray(raw)) {
+          return [
+              Math.max(0, Math.min(1, Number(raw[0]) || 0)),
+              Math.max(0, Math.min(1, Number(raw[1]) || 0)),
+              Math.max(0, Math.min(1, Number(raw[2]) || 0)),
+          ];
       }
-      
+      if (raw && typeof raw === 'object' && typeof raw.r === 'number') {
+          return [
+              Math.max(0, Math.min(1, raw.r)),
+              Math.max(0, Math.min(1, raw.g)),
+              Math.max(0, Math.min(1, raw.b)),
+          ];
+      }
+      let hex = typeof raw === 'string' ? raw.trim().replace(/^#/, '') : 'ffffff';
+      if (hex.length < 6) hex = hex.padEnd(6, 'f');
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      if (!Number.isFinite(r + g + b)) return [1, 1, 1];
+      return [r / 255, g / 255, b / 255];
+  }
+
+  private static rgb01ToHex(rgb: [number, number, number]): string {
+      const toByte = (v: number) => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0');
+      return toByte(rgb[0]) + toByte(rgb[1]) + toByte(rgb[2]);
+  }
+
+  private processBloomEvent(event: any, eventTimeSec: number): void {
+      const enabled = isEnabled(event?.enabled, true);
+      if (!enabled) {
+          this.bloomEnabled = false;
+          this.bloomTween = null;
+          this.bloomEffect?.setEnabled(false);
+          return;
+      }
+
+      const targetThreshold = event.threshold !== undefined ? Number(event.threshold) : this.bloomThreshold;
+      const targetIntensity = event.intensity !== undefined ? Number(event.intensity) : this.bloomIntensity;
+      const targetRgb = event.color !== undefined
+          ? Player.parseBloomRgb01(event.color)
+          : Player.parseBloomRgb01(this.bloomColor);
+      const floor = Number(event?.floor ?? 0);
+      const bpm = this.tileBPM[floor] || 100;
+      const secPerBeat = (60 / bpm) / Math.max(0.1, this.songPitch);
+      const duration = Math.max(0, Number(event?.duration) || 0) * secPerBeat;
+
+      this.bloomEnabled = true;
+      if (duration > 0) {
+          this.bloomTween = {
+              startTime: eventTimeSec,
+              duration,
+              ease: typeof event?.ease === 'string' ? event.ease : 'Linear',
+              startThreshold: this.bloomThreshold,
+              targetThreshold,
+              startIntensity: this.bloomIntensity,
+              targetIntensity,
+              startColor: Player.parseBloomRgb01(this.bloomColor),
+              targetColor: targetRgb,
+          };
+      } else {
+          this.bloomTween = null;
+          this.bloomThreshold = targetThreshold;
+          this.bloomIntensity = targetIntensity;
+          this.bloomColor = Player.rgb01ToHex(targetRgb);
+      }
+
       if (this.bloomEffect) {
-          this.bloomEffect.setEnabled(this.bloomEnabled);
+          this.bloomEffect.setEnabled(true);
           this.bloomEffect.setThreshold(this.bloomThreshold / 100);
           this.bloomEffect.setIntensity(this.bloomIntensity / 100);
           this.bloomEffect.setColor(this.bloomColor);
       }
+  }
+
+  private updateBloom(now: number): void {
+      if (!this.bloomEnabled || !this.bloomTween) return;
+      const tw = this.bloomTween;
+      const p = Math.max(0, Math.min(1, (now - tw.startTime) / Math.max(1e-6, tw.duration)));
+      const e = getEasingFunction(tw.ease)(p);
+      this.bloomThreshold = tw.startThreshold + (tw.targetThreshold - tw.startThreshold) * e;
+      this.bloomIntensity = tw.startIntensity + (tw.targetIntensity - tw.startIntensity) * e;
+      this.bloomColor = Player.rgb01ToHex([
+          tw.startColor[0] + (tw.targetColor[0] - tw.startColor[0]) * e,
+          tw.startColor[1] + (tw.targetColor[1] - tw.startColor[1]) * e,
+          tw.startColor[2] + (tw.targetColor[2] - tw.startColor[2]) * e,
+      ]);
+      if (this.bloomEffect) {
+          this.bloomEffect.setThreshold(this.bloomThreshold / 100);
+          this.bloomEffect.setIntensity(this.bloomIntensity / 100);
+          this.bloomEffect.setColor(this.bloomColor);
+      }
+      if (p >= 1) this.bloomTween = null;
   }
   
   private processCustomBGEvent(event: any): void {
@@ -5929,8 +6071,9 @@ export class Player implements IPlayer {
    * 时开启；没这类装饰的谱面继续走原路径，不额外增加 RT。
    */
   private syncBackgroundPassState(): boolean {
-    const on = this.rendererType === 'webgl' && this._decorationsBuilt
-      && !!this.decorationManager && this.decorationManager.hasBackgroundDecorations();
+    const hasBgDeco = this._decorationsBuilt && !!this.decorationManager && this.decorationManager.hasBackgroundDecorations();
+    const hasBgFilter = !!(this.bgFilterManager && this.bgFilterManager.hasActive());
+    const on = this.rendererType === 'webgl' && (hasBgDeco || hasBgFilter);
     if (on === this.backgroundPassEnabled) return on;
     this.backgroundPassEnabled = on;
     this.decorationManager?.setBackgroundPassEnabled(on);
@@ -5949,8 +6092,8 @@ export class Player implements IPlayer {
     const h = Math.max(1, Math.floor((this.container?.clientHeight || window.innerHeight) * dpr));
     if (!this.backgroundBaseRT) {
       this.backgroundBaseRT = new WebGLRenderTarget(w, h, {
-        depthBuffer: false,
-        stencilBuffer: false,
+        depthBuffer: true,
+        stencilBuffer: true,
         generateMipmaps: false,
       });
     } else if (this.backgroundBaseRT.width !== w || this.backgroundBaseRT.height !== h) {
@@ -6009,19 +6152,64 @@ export class Player implements IPlayer {
     }
     this.backgroundBaseScene.background = oldBg;
 
-    renderer.setRenderTarget(fin);
-    this.blitPass.render(renderer, base.texture, this.blitCamera);
-    renderer.clear(false, true, true);
-    if (this.decorationManager) {
-      this.decorationManager.updateBackgroundUniforms(
-        base.texture, base.width, base.height);
+    if (this.decorationManager && this.decorationManager.hasActiveBackgroundBlend()) {
+      // 先把普通背景装饰（无 BackdropBlend）画入 base（含背景图/视频），
+      // 再 blit 到 fin 并仅画 BackdropBlend 背景装饰，避免擦除下层背景装饰。
+      renderer.setRenderTarget(base);
+      renderer.clear(false, true, true);
       const oldAuto = renderer.autoClear;
       renderer.autoClear = false;
+      this.decorationManager.setBackgroundBlendPassMode('normal');
       try {
         renderer.render(this.decorationManager.getBackgroundScene(), this.camera);
       } finally {
+        this.decorationManager.setBackgroundBlendPassMode('all');
         renderer.autoClear = oldAuto;
       }
+
+      renderer.setRenderTarget(fin);
+      this.blitPass.render(renderer, base.texture, this.blitCamera);
+      renderer.clear(false, true, true);
+      this.decorationManager.updateBackgroundUniforms(base.texture, base.width, base.height);
+      const oldAuto2 = renderer.autoClear;
+      renderer.autoClear = false;
+      this.decorationManager.setBackgroundBlendPassMode('blend');
+      try {
+        renderer.render(this.decorationManager.getBackgroundScene(), this.camera);
+      } finally {
+        this.decorationManager.setBackgroundBlendPassMode('all');
+        renderer.autoClear = oldAuto2;
+      }
+    } else {
+      renderer.setRenderTarget(fin);
+      this.blitPass.render(renderer, base.texture, this.blitCamera);
+      renderer.clear(false, true, true);
+      if (this.decorationManager) {
+        this.decorationManager.updateBackgroundUniforms(
+          base.texture, base.width, base.height);
+        const oldAuto = renderer.autoClear;
+        renderer.autoClear = false;
+        try {
+          renderer.render(this.decorationManager.getBackgroundScene(), this.camera);
+        } finally {
+          renderer.autoClear = oldAuto;
+        }
+      }
+    }
+    if (this.bgFilterManager && this.bgFilterManager.hasActive()) {
+      if (!this.backgroundFilteredRT || this.backgroundFilteredRT.width !== fin.width || this.backgroundFilteredRT.height !== fin.height) {
+        this.backgroundFilteredRT?.dispose();
+        this.backgroundFilteredRT = new WebGLRenderTarget(fin.width, fin.height, {
+          depthBuffer: false,
+          stencilBuffer: false,
+          generateMipmaps: false,
+        });
+        this.backgroundFilteredRT.texture.generateMipmaps = false;
+        this.backgroundFilteredRT.texture.colorSpace = SRGBColorSpace;
+      }
+      this.bgFilterManager.setSize(fin.width, fin.height);
+      this.bgFilterManager.render(renderer, fin.texture, this.backgroundFilteredRT, true);
+      return this.backgroundFilteredRT.texture;
     }
     return fin.texture;
   }
@@ -6058,10 +6246,6 @@ export class Player implements IPlayer {
       this.backdropRT = new WebGLRenderTarget(w, h, { stencilBuffer: true });
     } else if (this.backdropRT.width !== w || this.backdropRT.height !== h) {
       this.backdropRT.setSize(w, h);
-    }
-    const outCS = (this.renderer as WebGLRenderer).outputColorSpace;
-    if (outCS && (this.backdropRT.texture as any).colorSpace !== outCS) {
-      (this.backdropRT.texture as any).colorSpace = outCS;
     }
     if (!this.blitPass) {
       this.blitPass = new BlitPass();
@@ -6111,12 +6295,15 @@ export class Player implements IPlayer {
     this.bloomThreshold = 50;
     this.bloomIntensity = 100;
     this.bloomColor = 'ffffff';
+    this.bloomTween = null;
     if (this.bloomEffect) {
       this.bloomEffect.setEnabled(false);
       this.bloomEffect.setThreshold(0.5);
       this.bloomEffect.setIntensity(1);
       this.bloomEffect.setColor('ffffff');
     }
+    this.filterManager?.reset();
+    this.bgFilterManager?.reset();
     
     // Reset Flash effect
     if (this.flashEffect) {
@@ -6774,6 +6961,7 @@ export class Player implements IPlayer {
       }
     }
     this.filterManager?.setSize(width, height);
+    this.bgFilterManager?.setSize(width, height);
     this.hallOfMirrors?.setSize(width, height);
     
     this.updateVideoSize();
@@ -7606,6 +7794,7 @@ export class Player implements IPlayer {
    */
   private createFastTileInstance(index: number): boolean {
     if (!this.isHugeLevel || !this.instancedMeshManager) return false;
+    if (this.timelineManager?.getAnimatedTileIndices().has(index)) return false;
     const tiles = this.levelData.tiles;
     const dir = tileDirection(tiles, index);
     const prevDir = index > 0 ? tileDirection(tiles, index - 1) : 0;
@@ -8369,9 +8558,9 @@ export class Player implements IPlayer {
    * @param filename The filename to reference this image
    * @param url The URL or base64 data URL of the image
    */
-  public registerDecorationImage(filename: string, url: string): void {
+  public registerDecorationImage(filename: string, url: string, blob?: Blob, deferLoad?: boolean): void {
     if (this.decorationManager) {
-      this.decorationManager.registerCustomImage(filename, url);
+      this.decorationManager.registerCustomImage(filename, url, blob, deferLoad);
     }
   }
   
@@ -8683,6 +8872,10 @@ export class Player implements IPlayer {
       this.backgroundFinalRT.dispose();
       this.backgroundFinalRT = null;
     }
+    if (this.backgroundFilteredRT) {
+      this.backgroundFilteredRT.dispose();
+      this.backgroundFilteredRT = null;
+    }
     this.backgroundBaseScene.clear();
     if (this.blitPass) {
       this.blitPass.dispose();
@@ -8692,6 +8885,10 @@ export class Player implements IPlayer {
     if (this.filterManager) {
       this.filterManager.dispose();
       this.filterManager = null;
+    }
+    if (this.bgFilterManager) {
+      this.bgFilterManager.dispose();
+      this.bgFilterManager = null;
     }
     if (this.bloomEffect) {
       this.bloomEffect.dispose();

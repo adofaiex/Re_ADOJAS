@@ -99,6 +99,13 @@ export class ObjectFloorBatchManager {
         this.items.push(item);
     }
 
+    /** 切换全部批次的显隐（用于背景两遍渲染时隐藏非 BackdropBlend 轨道）。 */
+    public setVisible(visible: boolean): void {
+        for (const b of this.batches.values()) {
+            b.mesh.visible = visible && b.count > 0;
+        }
+    }
+
     /** 每帧调用（在 add 之后）：写入实例数据并更新 count。 */
     public flush(): void {
         for (const b of this.batches.values()) b.count = 0;
@@ -128,19 +135,21 @@ export class ObjectFloorBatchManager {
     }
 
     private ensureBatch(it: ObjectFloorItem): Batch {
-        let b = this.batches.get(it.geoKey);
+        const isTranslucent = it.opacity < 0.999;
+        const batchKey = `${it.geoKey}|${isTranslucent ? 'tr' : 'op'}`;
+        let b = this.batches.get(batchKey);
         if (!b) {
-            // 初始容量按需增长：先用 64，满了两倍扩
-            b = this.createBatch(it, 64);
-            this.batches.set(it.geoKey, b);
+            // 初始容量按需增长：先用 64，满了两倍扩；透明批次不写深度缓冲
+            b = this.createBatch(it, 64, isTranslucent);
+            this.batches.set(batchKey, b);
         }
         if (b.count >= b.mesh.instanceMatrix.count) {
-            this.grow(b, it);
+            this.grow(b, it, isTranslucent);
         }
         return b;
     }
 
-    private createBatch(it: ObjectFloorItem, capacity: number): Batch {
+    private createBatch(it: ObjectFloorItem, capacity: number, isTranslucent: boolean): Batch {
         const geo = new BufferGeometry();
         geo.setIndex(new BufferAttribute(it.indices, 1));
         geo.setAttribute('position', new BufferAttribute(it.positions, 3));
@@ -159,16 +168,16 @@ export class ObjectFloorBatchManager {
         const material = new ShaderMaterial({
             vertexShader: VERT,
             fragmentShader: FRAG,
-            transparent: true,
+            transparent: isTranslucent,
             depthTest: true,
-            depthWrite: true,   // 与普通砖一致：深度缓冲决定层叠
+            depthWrite: !isTranslucent,
             side: DoubleSide,
         });
 
         const mesh = new InstancedMesh(geo, material, capacity);
         mesh.instanceMatrix.setUsage(DynamicDrawUsage);
         mesh.frustumCulled = false;
-        mesh.renderOrder = 0;        // 层级交给深度缓冲（实例矩阵里带 z）
+        mesh.renderOrder = isTranslucent ? 0.5 : 0; // 半透明批次排在不透明之后
         mesh.count = 0;
         this.parent.add(mesh);
 
@@ -176,7 +185,7 @@ export class ObjectFloorBatchManager {
     }
 
     /** 超出容量：原地扩容（保持 batches 里同一个 Batch 引用，调用方不受影响）。 */
-    private grow(b: Batch, it: ObjectFloorItem): void {
+    private grow(b: Batch, it: ObjectFloorItem, isTranslucent: boolean): void {
         const oldCount = b.count;
         const oldMatrices = new Float32Array(b.mesh.instanceMatrix.array as Float32Array);
         const oldFill = new Float32Array(b.aFill.array as Float32Array);
@@ -188,7 +197,7 @@ export class ObjectFloorBatchManager {
         b.geo.dispose();
         b.material.dispose();
 
-        const fresh = this.createBatch(it, Math.max(64, b.mesh.instanceMatrix.count * 2));
+        const fresh = this.createBatch(it, Math.max(64, b.mesh.instanceMatrix.count * 2), isTranslucent);
         b.geo = fresh.geo;
         b.mesh = fresh.mesh;
         b.material = fresh.material;

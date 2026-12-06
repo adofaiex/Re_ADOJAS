@@ -21,8 +21,14 @@ export class DecorationTextureStore {
     private waiters: Map<string, Waiter[]> = new Map();
     private loading: Set<string> = new Set();
     private failed: Set<string> = new Set();
-    private queue: { name: string; url: string }[] = [];
+    private queue: { name: string; url: string; blob?: Blob }[] = [];
+    /** 失败重试计数、原始 URL 与直传 Blob（避免 blob: fetch 偶发失败永久钉成紫黑占位）。 */
+    private retries: Map<string, number> = new Map();
+    private urls: Map<string, string> = new Map();
+    private blobs: Map<string, Blob> = new Map();
+    private static readonly MAX_RETRIES = 2;
     private active = 0;
+    private retrying = 0;
     private generation = 0;
     private notFoundTex: Texture | null = null;
     private transparentTex: Texture | null = null;
@@ -76,7 +82,7 @@ export class DecorationTextureStore {
         for (const k of this.cache.keys()) if (!this.failed.has(k)) n++;
         return n;
     }
-    public get pendingCount(): number { return this.queue.length + this.active; }
+    public get pendingCount(): number { return this.queue.length + this.active + this.retrying; }
 
     /** 各装饰通用的"无贴图"占位（全透明，用于未导入美术的装饰）。 */
     public get transparent(): Texture {
@@ -129,7 +135,7 @@ export class DecorationTextureStore {
      * - 否则入队（限并发），加载完成后回调；失败回调 NotFound。
      * `onLoad` 可能在本次调用中同步触发，调用方自行处理即可。
      */
-    public request(name: string, url: string | undefined, onLoad: Waiter): void {
+    public request(name: string, url: string | undefined, onLoad: Waiter, blob?: Blob): void {
         const cached = this.cache.get(name);
         if (cached) { onLoad(cached); return; }
         if (!url || this.failed.has(name)) { onLoad(this.notFound); return; }
@@ -137,9 +143,11 @@ export class DecorationTextureStore {
         let list = this.waiters.get(name);
         if (!list) { list = []; this.waiters.set(name, list); }
         list.push(onLoad);
+        this.urls.set(name, url);
+        if (blob) this.blobs.set(name, blob);
 
         if (!this.loading.has(name)) {
-            this.queue.push({ name, url });
+            this.queue.push({ name, url, blob: blob ?? this.blobs.get(name) });
             this.pump();
         }
     }
@@ -149,15 +157,29 @@ export class DecorationTextureStore {
         this.cache.set(name, tex);
     }
 
-    /** 让某张图失效（重新导入/覆盖同名图时用），下次 request 会重新加载。 */
+    /** 让某张图及其变体键失效（重新导入/覆盖同名图时用），下次 request 会重新加载。 */
     public invalidate(name: string): void {
-        const old = this.cache.get(name);
-        if (old) {
-            // 兜底纹理是共享的，不能 dispose
-            if (old !== this.notFoundTex && old !== this.transparentTex && old !== this.placeholderTex) old.dispose();
-            this.cache.delete(name);
+        const prefix = name + '|';
+        for (const k of Array.from(this.cache.keys())) {
+            if (k === name || k.startsWith(prefix)) {
+                const old = this.cache.get(k);
+                // 兜底纹理是共享的，不能 dispose
+                if (old && old !== this.notFoundTex && old !== this.transparentTex && old !== this.placeholderTex) old.dispose();
+                this.cache.delete(k);
+            }
         }
-        this.failed.delete(name);
+        for (const k of Array.from(this.failed)) {
+            if (k === name || k.startsWith(prefix)) this.failed.delete(k);
+        }
+        for (const k of Array.from(this.retries.keys())) {
+            if (k === name || k.startsWith(prefix)) this.retries.delete(k);
+        }
+        for (const k of Array.from(this.urls.keys())) {
+            if (k === name || k.startsWith(prefix)) this.urls.delete(k);
+        }
+        for (const k of Array.from(this.blobs.keys())) {
+            if (k === name || k.startsWith(prefix)) this.blobs.delete(k);
+        }
     }
 
     /** 新一关/重置：丢弃进行中的回调，清掉全部缓存。 */
@@ -167,6 +189,10 @@ export class DecorationTextureStore {
         this.waiters.clear();
         this.loading.clear();
         this.failed.clear();
+        this.retries.clear();
+        this.urls.clear();
+        this.blobs.clear();
+        this.retrying = 0;
         for (const tex of this.cache.values()) {
             if (tex !== this.notFoundTex && tex !== this.transparentTex && tex !== this.placeholderTex) tex.dispose();
         }
@@ -187,7 +213,7 @@ export class DecorationTextureStore {
             this.loading.add(job.name);
             this.active++;
             const gen = this.generation;
-            loadCompressedTexture(job.url, this.maxDimension)
+            loadCompressedTexture(job.url, this.maxDimension, job.blob ?? this.blobs.get(job.name))
                 .then(tex => this.finish(job.name, tex, gen))
                 .catch(err => {
                     console.warn('[Decoration] texture load failed:', job.name, err);
@@ -200,10 +226,41 @@ export class DecorationTextureStore {
         this.loading.delete(name);
         this.active--;
         // 已经 clear()/重置过 → 丢弃这次结果（不能把上一关的纹理带进来）
-        if (gen !== this.generation) { this.pump(); return; }
+        if (gen !== this.generation) {
+            if (tex && tex !== this.notFoundTex && tex !== this.transparentTex && tex !== this.placeholderTex) {
+                tex.dispose();
+            }
+            this.pump();
+            return;
+        }
+
+        if (!tex) {
+            const attempt = this.retries.get(name) ?? 0;
+            if (attempt < DecorationTextureStore.MAX_RETRIES) {
+                this.retries.set(name, attempt + 1);
+                this.retrying++;
+                setTimeout(() => {
+                    this.retrying = Math.max(0, this.retrying - 1);
+                    if (gen !== this.generation || this.cache.has(name) || this.loading.has(name)) return;
+                    const u = this.urls.get(name);
+                    if (u) {
+                        this.queue.push({ name, url: u, blob: this.blobs.get(name) });
+                        this.pump();
+                    } else {
+                        this.finish(name, null, gen);
+                    }
+                }, 150 * (attempt + 1));
+                this.pump();
+                return;
+            }
+            this.retries.delete(name);
+            this.failed.add(name);
+        } else {
+            this.retries.delete(name);
+            this.failed.delete(name);
+        }
 
         const out = tex ?? this.notFound;
-        if (!tex) this.failed.add(name);
         this.cache.set(name, out);
 
         const list = this.waiters.get(name);
